@@ -6,13 +6,12 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.FileChannel;
+import com.goodcontent.lineage.DurableControlFile;
+import com.goodcontent.lineage.PrestigeContracts;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
+import java.nio.file.LinkOption;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
@@ -101,7 +100,10 @@ public final class AxiomContracts {
     public static Build decode(byte[] bytes) {
         if (bytes.length > MAX_BYTES) throw new IllegalArgumentException("World-law contract exceeds bounded size");
         JsonObject root = strictJson(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
-        if (!root.keySet().equals(FIELDS) || !text(root.get("schema")).equals(SCHEMA)) throw new IllegalArgumentException("Unknown/incomplete world-law contract schema");
+        if (root.has("schema") && !text(root.get("schema")).equals(SCHEMA)) {
+            throw new com.goodcontent.lineage.PrestigeContracts.UnsupportedControlFormat("Unsupported world-law contract schema");
+        }
+        if (!root.keySet().equals(FIELDS)) throw new IllegalArgumentException("Incomplete world-law contract schema");
         Set<String> selected = new TreeSet<>();
         if (root.getAsJsonArray("selected").size() > 24) throw new IllegalArgumentException("Too many world laws");
         for (JsonElement value : root.getAsJsonArray("selected")) if (!selected.add(text(value))) throw new IllegalArgumentException("Duplicate world law");
@@ -111,7 +113,7 @@ public final class AxiomContracts {
         if (!digest(value).equals(text(root.get("sha256")))) throw new IllegalArgumentException("World-law contract checksum mismatch");
         return value;
     }
-    private static JsonElement strictJson(String source) {
+    static JsonElement strictJson(String source) {
         try (com.google.gson.stream.JsonReader reader = new com.google.gson.stream.JsonReader(new java.io.StringReader(source))) {
             reader.setLenient(false);
             JsonElement result = readJson(reader, 0);
@@ -187,19 +189,13 @@ public final class AxiomContracts {
     }
 
     public static Build read(Path path) throws IOException {
-        if (!Files.isRegularFile(path) || Files.size(path) > MAX_BYTES) throw new IOException("Missing/oversized world-law contract: " + path.getFileName());
-        return decode(Files.readAllBytes(path));
+        if (!PrestigeContracts.regularFileOrAbsent(path)) throw new IOException("Missing world-law contract: " + path.getFileName());
+        try (var bytes = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            return decode(bytes.readNBytes(MAX_BYTES + 1));
+        }
     }
     public static void write(Path path, Build build) throws IOException { atomic(path, encode(build)); }
     public static void atomic(Path path, byte[] bytes) throws IOException {
-        Files.createDirectories(path.toAbsolutePath().getParent());
-        Path partial = Files.createTempFile(path.toAbsolutePath().getParent(), path.getFileName().toString(), ".partial");
-        try {
-            try (FileChannel channel = FileChannel.open(partial, StandardOpenOption.WRITE)) {
-                ByteBuffer buffer = ByteBuffer.wrap(bytes); while (buffer.hasRemaining()) channel.write(buffer); channel.force(true);
-            }
-            Files.move(partial, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            try (FileChannel directory = FileChannel.open(path.toAbsolutePath().getParent(), StandardOpenOption.READ)) { directory.force(true); }
-        } finally { Files.deleteIfExists(partial); }
+        DurableControlFile.replace(path, bytes);
     }
 }

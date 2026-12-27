@@ -69,12 +69,21 @@ public final class WorldPolicies {
     }
 
     public static void apply(ServerLevel level, BlockPos anchor, String transaction) {
+        apply(level, anchor, transaction, false);
+    }
+
+    public static void apply(ServerLevel level, BlockPos anchor, String transaction, boolean newSuccessor) {
         MinecraftServer server = level.getServer();
         if (!level.dimension().equals(Level.OVERWORLD)) throw new IllegalArgumentException("World policies require overworld");
         List<String> effects = List.of("turning_year", "founders_exchange", "chosen_omen", "communal_archive");
         if (effects.stream().noneMatch(id -> WorldAxiomService.has(server, id))) return;
-        WorldPolicyData data = WorldPolicyData.get(level);
+        WorldPolicyData data = WorldPolicyData.get(level, newSuccessor);
         CompoundTag journal = data.entry(transaction);
+        // A promoted world may already have progressed its native calendar. An
+        // incomplete one-time season receipt is not permission to choose a new origin.
+        if (!newSuccessor && WorldAxiomService.has(server, "turning_year") && !journal.getBoolean("turning_year")) {
+            throw new IllegalStateException("Promoted world is missing a completed starting-season receipt");
+        }
         for (String id : effects) {
             if (!WorldAxiomService.has(server, id)) continue;
             // Native owner receipts live WITH their state. Revisit them and the pinned archive plan

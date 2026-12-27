@@ -21,6 +21,7 @@ public final class AxiomLayout {
         if (!layout.radial()) return List.of();
         if (widths.length != AxiomCatalog.nodes().size() || textHeight < 1) throw new IllegalArgumentException("Invalid label metrics");
         Rect map = layout.map();
+        if (textHeight > map.height() - 4) return List.of();
         List<Rect> occupied = new ArrayList<>();
         for (var node : layout.nodes()) {
             Rect r = node.bounds(); occupied.add(new Rect(r.x() - 2, r.y() - 2, r.width() + 4, r.height() + 4));
@@ -37,7 +38,8 @@ public final class AxiomLayout {
             if (AxiomCatalog.nodes().get(index).branch() != b) continue;
             int nodeIndex = index;
             Rect icon = layout.nodes().stream().filter(place -> place.index() == nodeIndex).findFirst().orElseThrow().bounds();
-            int w = Math.min(widths[index], map.width() - 4);
+            int w = widths[index];
+            if (w <= 0 || w > map.width() - 4) continue;
             boolean left = b == 4 || b == 5;
             int x = left ? icon.x() - 6 - w : icon.right() + 6;
             x = Math.max(map.x() + 2, Math.min(map.right() - w - 2, x));
@@ -54,19 +56,24 @@ public final class AxiomLayout {
                     if (clear) { chosen = candidate; break; }
                 }
             }
-            if (chosen == null) throw new IllegalStateException("No full-name label space for node " + index);
+            // Label decoration is optional. The icon, tooltip and selected-node panel
+            // remain available when a resource font makes the full label too wide to place.
+            if (chosen == null) continue;
             result.add(new LabelPlace(index, chosen));
             occupied.add(new Rect(chosen.x() - 2, chosen.y() - 1, chosen.width() + 4, chosen.height() + 2));
         }
         return List.copyOf(result);
     }
+    public static Rect branchTip(Layout layout, int branch) {
+        if (!layout.radial() || branch < 0 || branch > 5) throw new IllegalArgumentException("Invalid radial branch");
+        return layout.nodes().stream().filter(place -> AxiomCatalog.nodes().get(place.index()).branch() == branch)
+                .reduce((first, last) -> last).orElseThrow().bounds();
+    }
+
     /** Shared renderer/label-reservation caption geometry; diagonal captions have >=4px icon clearance. */
     public static Rect caption(Layout layout, int branch, int textWidth, int textHeight) {
-        if (!layout.radial() || branch < 0 || branch > 5 || textWidth < 1 || textHeight < 1)
-            throw new IllegalArgumentException("Invalid radial caption metrics");
-        Rect map = layout.map(), tip = layout.nodes().stream()
-                .filter(place -> AxiomCatalog.nodes().get(place.index()).branch() == branch)
-                .reduce((first, last) -> last).orElseThrow().bounds();
+        if (textWidth < 1 || textHeight < 1) throw new IllegalArgumentException("Invalid radial caption metrics");
+        Rect map = layout.map(), tip = branchTip(layout, branch);
         int cx = map.x() + map.width() / 2, cy = map.y() + map.height() / 2;
         double a = Math.atan2(tip.y() + 12 - cy, tip.x() + 12 - cx);
         int ex = tip.x() + 12 + (int) (Math.cos(a) * 19);

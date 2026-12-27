@@ -1,5 +1,6 @@
 package com.goodcontent.lineage.worldshaping.world;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import net.minecraft.core.BlockPos;
@@ -62,6 +63,16 @@ final class CommunalArchive {
             if (!existing.isAir() && !existing.equals(e.getValue()))
                 throw new IllegalStateException("Archive plan obstructed at " + e.getKey());
         }
+        BlockPos signPos = origin.offset(0, 1, -4);
+        Component[] lines = new Component[4];
+        for (int i = 0; i < 4; i++) lines[i] = Component.literal(plaque.substring(Math.min(i * 64, plaque.length()), Math.min((i + 1) * 64, plaque.length())));
+        SignText expectedPlaque = new SignText(lines, lines, DyeColor.BLACK, false);
+        if (!level.getBlockState(signPos).isAir()) {
+            if (!(level.getBlockEntity(signPos) instanceof SignBlockEntity sign)
+                    || !canWritePlaque(sign.getFrontText(), sign.getBackText(), sign.isWaxed(), expectedPlaque)) {
+                throw new IllegalStateException("Archive plaque contains unowned sign data at " + signPos);
+            }
+        }
         BlockPos chestPos = origin.offset(0, 1, 2);
         if (level.getBlockEntity(chestPos) instanceof ChestBlockEntity chest) {
             for (int slot = 0; slot < chest.getContainerSize(); slot++) {
@@ -79,15 +90,23 @@ final class CommunalArchive {
             throw new IllegalStateException("Archive chest missing");
         for (int i = 0; i < 4; i++) if (chest.getItem(i).isEmpty()) chest.setItem(i, books[i]);
         chest.setChanged();
-        BlockPos signPos = origin.offset(0, 1, -4);
         if (!(level.getBlockEntity(signPos) instanceof SignBlockEntity sign))
             throw new IllegalStateException("Archive plaque missing");
-        Component[] lines = new Component[4];
-        for (int i = 0; i < 4; i++) lines[i] = Component.literal(plaque.substring(Math.min(i * 64, plaque.length()), Math.min((i + 1) * 64, plaque.length())));
-        sign.setText(new SignText(lines, lines, DyeColor.BLACK, false), true);
+        sign.setText(expectedPlaque, true);
         sign.setWaxed(true);
         sign.setChanged();
         level.sendBlockUpdated(signPos, level.getBlockState(signPos), level.getBlockState(signPos), 3);
+    }
+
+    static boolean canWritePlaque(SignText front, SignText back, boolean waxed, SignText expected) {
+        SignText blank = new SignText();
+        return sameSignText(back, blank) && (sameSignText(front, expected) || !waxed && sameSignText(front, blank));
+    }
+
+    private static boolean sameSignText(SignText left, SignText right) {
+        return left.getColor() == right.getColor() && left.hasGlowingText() == right.hasGlowingText()
+                && Arrays.equals(left.getMessages(false), right.getMessages(false))
+                && Arrays.equals(left.getMessages(true), right.getMessages(true));
     }
 
     private record Site(BlockPos origin, int[] legs) {}

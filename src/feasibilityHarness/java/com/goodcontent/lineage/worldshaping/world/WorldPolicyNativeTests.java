@@ -5,9 +5,12 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.gametest.framework.GameTest;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.WallSignBlock;
 import net.minecraft.world.level.block.entity.ChestBlockEntity;
+import net.minecraft.world.level.block.entity.SignBlockEntity;
 import net.minecraftforge.gametest.GameTestHolder;
 import net.minecraftforge.gametest.PrefixGameTestTemplate;
 
@@ -58,6 +61,26 @@ public final class WorldPolicyNativeTests {
         catch (IllegalStateException expected) { rejected = true; }
         helper.assertTrue(rejected, "Obstructed plan accepted");
         helper.assertTrue(helper.getLevel().getBlockState(origin).is(Blocks.DIAMOND_BLOCK), "Existing block overwritten");
+
+        var level = helper.getLevel();
+        level.setBlockAndUpdate(origin, Blocks.AIR.defaultBlockState());
+        level.setBlockAndUpdate(origin.offset(0, 1, -3), Blocks.OAK_PLANKS.defaultBlockState());
+        BlockPos plaque = origin.offset(0, 1, -4);
+        level.setBlockAndUpdate(plaque, Blocks.OAK_WALL_SIGN.defaultBlockState()
+                .setValue(WallSignBlock.FACING, net.minecraft.core.Direction.NORTH));
+        if (!(level.getBlockEntity(plaque) instanceof SignBlockEntity sign)) throw new IllegalStateException("Fixture sign missing");
+        sign.setText(sign.getFrontText().setMessage(0, Component.literal("Player-owned sign")), true);
+        sign.setText(sign.getBackText().setMessage(0, Component.literal("Keep the reverse")), false);
+        sign.setWaxed(true);
+        rejected = false;
+        try { CommunalArchive.apply(level, origin, config, journal, new WorldPolicyData()); }
+        catch (IllegalStateException expected) { rejected = expected.getMessage().contains("unowned sign data"); }
+        helper.assertTrue(rejected, "Matching block state must not authorize replacement of another sign's data");
+        helper.assertTrue(level.getBlockState(origin).isAir() && level.getBlockState(origin.offset(0, 1, 2)).isAir(),
+                "Sign ownership must be checked before placing the floor or chest");
+        helper.assertTrue(sign.getFrontText().getMessage(0, false).getString().equals("Player-owned sign")
+                && sign.getBackText().getMessage(0, false).getString().equals("Keep the reverse") && sign.isWaxed(),
+                "Existing sign text and wax must not change");
         helper.succeed();
     }
 

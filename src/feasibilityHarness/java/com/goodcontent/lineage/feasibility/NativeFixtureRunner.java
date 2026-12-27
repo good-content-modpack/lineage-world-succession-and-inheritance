@@ -213,6 +213,13 @@ public final class NativeFixtureRunner {
 
     private static void begin(MinecraftServer target) {
         campaign = null;
+        if ("lifecycle".equals(System.getProperty("world_axioms.campaign"))) {
+            try { LifecycleFixtureGuard.requireDisposable(target); }
+            catch (IOException | IllegalArgumentException error) {
+                LOG.error("Native lifecycle fixture refused: no verified disposable server world", error);
+                return;
+            }
+        }
         if (pendingSuccession(target)) {
             LOG.warn("Native fixture start refused: successor/reset request appeared; world left untouched.");
             return;

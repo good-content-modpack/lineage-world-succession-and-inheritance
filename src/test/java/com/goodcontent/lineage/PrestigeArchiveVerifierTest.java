@@ -3,6 +3,8 @@ package com.goodcontent.lineage;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -12,9 +14,12 @@ import java.util.List;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 final class PrestigeArchiveVerifierTest {
     @TempDir Path temp;
@@ -77,6 +82,74 @@ final class PrestigeArchiveVerifierTest {
         IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
                 () -> PrestigeArchiveVerifier.validateManifest(manifest));
         assertEquals("manifest paths are not sorted", error.getMessage());
+    }
+
+    @Test void parserRejectsOversizedLinesAndUnmatchedRowCounts() {
+        String header = "BC_PRESTIGE_ARCHIVE_V1\nlineage\tlineage-test\ntransaction\ttransaction-test\n";
+        String levelRow = "file\tbGV2ZWwuZGF0\t1\t" + "0".repeat(64) + "\n";
+        IllegalArgumentException oversized = assertThrows(IllegalArgumentException.class, () ->
+                PrestigeArchiveVerifier.validateManifest((header + "file_count\t1\n"
+                        + "\t".repeat(PrestigeArchiveVerifier.MAX_MANIFEST_LINE_BYTES + 1) + "\n")
+                        .getBytes(StandardCharsets.UTF_8)));
+        assertEquals("archive manifest line exceeds size limit", oversized.getMessage());
+
+        for (String invalid : List.of(header + "file_count\t2147483647\n" + levelRow,
+                header + "file_count\t1\n" + levelRow + "\n".repeat(1024 * 1024))) {
+            IllegalArgumentException mismatch = assertThrows(IllegalArgumentException.class, () ->
+                    PrestigeArchiveVerifier.validateManifest(invalid.getBytes(StandardCharsets.UTF_8)));
+            assertEquals("manifest file_count does not match rows", mismatch.getMessage());
+        }
+        assertThrows(IllegalArgumentException.class, () -> PrestigeArchiveVerifier.validateManifest(
+                (header + "file_count\t1\n" + levelRow.stripTrailing()).getBytes(StandardCharsets.UTF_8)));
+        assertDoesNotThrow(() -> PrestigeArchiveVerifier.validateManifest(
+                (header + "file_count\t1\n" + levelRow).getBytes(StandardCharsets.UTF_8)));
+    }
+
+    @Test void digestRequiresTheActualStreamLengthToMatchTheManifest() throws Exception {
+        byte[] bytes = {1, 2, 3};
+        String expected = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+        assertEquals(expected, PrestigeArchiveVerifier.sha256(new ByteArrayInputStream(bytes), 3, "level.dat"));
+        assertThrows(IOException.class, () ->
+                PrestigeArchiveVerifier.sha256(new ByteArrayInputStream(bytes), 4, "level.dat"));
+        var oversized = new ByteArrayInputStream(new byte[200_000]);
+        assertThrows(IOException.class, () -> PrestigeArchiveVerifier.sha256(oversized, 3, "level.dat"));
+        assertEquals(199_996, oversized.available(), "Only one byte beyond the advertised length may be read");
+    }
+
+    @Test void generatorDoesNotWriteAnywhereInTheSourceWorld() throws Exception {
+        Path world = temp.resolve("saves/world");
+        Path region = Files.createDirectories(world.resolve("region"));
+        byte[] level = {1, 2, 3};
+        byte[] chunk = {4, 5, 6};
+        Path levelFile = Files.write(world.resolve("level.dat"), level);
+        Path regionFile = Files.write(region.resolve("r.0.0.mca"), chunk);
+        Path newManifest = region.resolve("manifest.tsv");
+        Path alias = Files.createSymbolicLink(temp.resolve("save-alias"), world.getParent());
+        Path aliasWorld = alias.resolve("world");
+
+        for (Path output : List.of(levelFile, regionFile, newManifest,
+                aliasWorld.resolve("level.dat"), aliasWorld.resolve("region/r.0.0.mca"))) {
+            IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                    () -> PrestigeArchiveVerifier.generateManifest(world, output, "lineage-test", "transaction-test"));
+            assertTrue(failure.getMessage().contains("outside the source world"), failure::getMessage);
+            assertArrayEquals(level, Files.readAllBytes(levelFile));
+            assertArrayEquals(chunk, Files.readAllBytes(regionFile));
+            assertFalse(Files.exists(newManifest));
+        }
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class,
+                () -> PrestigeArchiveVerifier.generateManifest(aliasWorld, regionFile, "lineage-test", "transaction-test"));
+        assertTrue(failure.getMessage().contains("outside the source world"), failure::getMessage);
+        assertArrayEquals(chunk, Files.readAllBytes(regionFile));
+
+        Path sibling = Files.createDirectory(world.resolveSibling("world-backup"));
+        Path manifest = sibling.resolve("manifest.tsv");
+        PrestigeArchiveVerifier.generateManifest(aliasWorld, manifest, "lineage-test", "transaction-test");
+        assertDoesNotThrow(() -> PrestigeArchiveVerifier.validateManifest(Files.readAllBytes(manifest)));
+        assertArrayEquals(level, Files.readAllBytes(levelFile));
+        assertArrayEquals(chunk, Files.readAllBytes(regionFile));
+        try (var entries = Files.list(region)) {
+            assertEquals(List.of(regionFile), entries.toList(), "No manifest or staging file may enter the save");
+        }
     }
 
     @Test void generatorRejectsSymbolicLinks() throws Exception {

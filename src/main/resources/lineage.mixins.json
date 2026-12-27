@@ -10,6 +10,7 @@
     "SchematicannonBlockEntityMixin",
     "SchematicFlightProvenanceMixin",
     "SchematicSubstitutionPlacementMixin",
+    "AxiomCattleSexAccess",
     "AxiomPlayerListAccess",
     "AxiomRegionFileStorageAccess",
     "AxiomSavedDataAtomicMixin"

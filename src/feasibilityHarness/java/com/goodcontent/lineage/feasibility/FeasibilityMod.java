@@ -64,7 +64,10 @@ public final class FeasibilityMod {
             }
             case "exploration" -> List.of(ExplorationNativeGameTests.class, ExplorationEntryGameTests.class);
             case "world" -> List.of(WorldPolicyNativeTests.class);
-            case "lifecycle" -> List.of(AxiomLifecycleNativeTests.class);
+            case "lifecycle" -> {
+                LifecycleFixtureGuard.requireSelection();
+                yield List.of(AxiomLifecycleNativeTests.class);
+            }
             case "succession" -> {
                 if (!Boolean.getBoolean("world_axioms.nativeFixtures") || System.getProperty("world_axioms.test", "").isBlank())
                     throw new IllegalArgumentException("Succession requires the dedicated native runner and one exact world_axioms.test name");

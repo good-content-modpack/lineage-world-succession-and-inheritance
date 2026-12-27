@@ -3,10 +3,9 @@ package com.goodcontent.lineage;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.channels.FileChannel;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -199,15 +198,27 @@ public final class PrestigeContracts {
     }
 
     public static void writeLineage(Path path, Lineage lineage) throws IOException {
+        writeAtomic(path, lineageLines(lineage));
+    }
+
+    static void writeInitialSingleplayerLineage(Path path, Lineage lineage) throws IOException {
+        writeNewControl(path, contractBytes(lineageLines(lineage)));
+    }
+
+    static void confirmSingleplayerLineage(Path path, Lineage lineage) throws IOException {
+        DurableControlFile.confirm(path, contractBytes(lineageLines(lineage)));
+    }
+
+    private static List<String> lineageLines(Lineage lineage) {
         validateId("lineage ID", lineage.lineageId());
         if (lineage.totalPrestiges() < 0 || lineage.generation() < 0
                 || lineage.generation() != lineage.totalPrestiges()) {
             throw new IllegalArgumentException("invalid lineage counters");
         }
-        writeAtomic(path, List.of(LINEAGE_MAGIC,
+        return List.of(LINEAGE_MAGIC,
                 "lineage\t" + lineage.lineageId(),
                 "total_prestiges\t" + lineage.totalPrestiges(),
-                "generation\t" + lineage.generation()));
+                "generation\t" + lineage.generation());
     }
 
     public static void writeDraft(Path path, Draft draft) throws IOException {
@@ -237,37 +248,89 @@ public final class PrestigeContracts {
     }
 
     public static void writeReset(Path path, Reset reset) throws IOException {
+        writeAtomic(path, resetLines(reset));
+    }
+
+    static void confirmReset(Path path, Reset reset) throws IOException {
+        DurableControlFile.confirm(path, contractBytes(resetLines(reset)));
+    }
+
+    private static List<String> resetLines(Reset reset) {
         validateId("lineage ID", reset.lineageId());
         if (reset.baseGeneration() < 0) throw new IllegalArgumentException("base generation is negative");
         validateId("transaction ID", reset.transactionId());
         validateWorldName(reset.worldName());
         validateBiomes(reset.biomes());
-        writeAtomic(path, List.of(RESET_MAGIC,
+        return List.of(RESET_MAGIC,
                 "state\tcommitted", "lineage\t" + reset.lineageId(),
                 "base_generation\t" + reset.baseGeneration(),
                 "transaction\t" + reset.transactionId(), "world\t" + reset.worldName(),
                 "old_seed\t" + reset.oldSeed(), "biome_1\t" + encodeBiome(reset.biomes(), 0),
-                "biome_2\t" + encodeBiome(reset.biomes(), 1), "biome_3\t" + encodeBiome(reset.biomes(), 2), "seed_mode\trandom"));
+                "biome_2\t" + encodeBiome(reset.biomes(), 1), "biome_3\t" + encodeBiome(reset.biomes(), 2), "seed_mode\trandom");
     }
 
     public static void writeWorldBinding(Path path, WorldBinding binding) throws IOException {
+        writeAtomic(path, worldBindingLines(binding));
+    }
+
+    static void confirmWorldBinding(Path path, WorldBinding binding) throws IOException {
+        DurableControlFile.confirm(path, contractBytes(worldBindingLines(binding)));
+    }
+
+    private static List<String> worldBindingLines(WorldBinding binding) {
         validateId("lineage ID", binding.lineageId());
         validateId("transaction ID", binding.transactionId());
         validateWorldName(binding.worldName());
         validateBiomes(binding.biomes());
         if (binding.baseGeneration() < 0) throw new IllegalArgumentException("base generation is negative");
-        writeAtomic(path, List.of(WORLD_BINDING_MAGIC, "lineage\t" + binding.lineageId(),
+        return List.of(WORLD_BINDING_MAGIC, "lineage\t" + binding.lineageId(),
                 "base_generation\t" + binding.baseGeneration(), "transaction\t" + binding.transactionId(),
                 "world\t" + binding.worldName(), "old_seed\t" + binding.oldSeed(),
                 "biome_1\t" + encodeBiome(binding.biomes(), 0), "biome_2\t" + encodeBiome(binding.biomes(), 1),
-                "biome_3\t" + encodeBiome(binding.biomes(), 2)));
+                "biome_3\t" + encodeBiome(binding.biomes(), 2));
     }
 
+    /** Publishes a new binding only; an existing save's binding is never replaced. */
     public static void writeSingleplayerBinding(Path path, SingleplayerBinding binding) throws IOException {
+        writeNewControl(path, bindingBytes(binding));
+    }
+
+    static void confirmSingleplayerBinding(Path path, SingleplayerBinding binding) throws IOException {
+        DurableControlFile.confirm(path, bindingBytes(binding));
+    }
+
+    private static byte[] bindingBytes(SingleplayerBinding binding) {
         validateId("lineage ID", binding.lineageId());
         if (binding.generation() < 0) throw new IllegalArgumentException("generation is negative");
-        writeAtomic(path, List.of(SINGLEPLAYER_BINDING_MAGIC,
-                "lineage\t" + binding.lineageId(), "generation\t" + binding.generation()));
+        return contractBytes(List.of(SINGLEPLAYER_BINDING_MAGIC, "lineage\t" + binding.lineageId(),
+                "generation\t" + binding.generation()));
+    }
+
+    private static void writeNewControl(Path path, byte[] bytes) throws IOException {
+        Path parent = path.toAbsolutePath().getParent();
+        Files.createDirectories(parent);
+        Path partial = null;
+        boolean linked = false;
+        try (FileChannel directory = FileChannel.open(parent, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            directory.force(true);
+            partial = Files.createTempFile(parent, "." + path.getFileName() + ".", ".partial");
+            Files.write(partial, bytes);
+            try (FileChannel channel = FileChannel.open(partial, StandardOpenOption.WRITE)) { channel.force(true); }
+            // ATOMIC_MOVE has provider-specific behavior when a destination exists.
+            // A hard link publishes the completed file in one no-clobber operation.
+            Files.createLink(path, partial);
+            linked = true;
+            directory.force(true);
+        } catch (IOException | UnsupportedOperationException failure) {
+            if (!linked) {
+                if (failure instanceof IOException io) throw io;
+                throw new IOException("binding filesystem does not support atomic no-clobber publication", failure);
+            }
+            try { DurableControlFile.confirm(path, bytes); }
+            catch (IOException recovery) { failure.addSuppressed(recovery); throw new IOException("Binding publication durability is unconfirmed", failure); }
+        } finally {
+            if (partial != null) Files.deleteIfExists(partial);
+        }
     }
 
     public static void writeCandidateInhabited(Path path, CandidateInhabited marker) throws IOException {
@@ -350,9 +413,7 @@ public final class PrestigeContracts {
 
     private static Map<String, String> read(Path path, String magic, List<String> keys) throws IOException {
         List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
-        if (lines.size() != keys.size() + 1 || !lines.get(0).equals(magic)) {
-            throw new IllegalArgumentException("invalid or unsupported contract: " + path.getFileName());
-        }
+        validateControlHeader(path, lines, magic, keys.size());
         LinkedHashMap<String, String> result = new LinkedHashMap<>();
         for (int index = 0; index < keys.size(); index++) {
             String line = lines.get(index + 1);
@@ -386,19 +447,33 @@ public final class PrestigeContracts {
         return parsed;
     }
 
-    private static void writeAtomic(Path path, List<String> lines) throws IOException {
-        Files.createDirectories(path.getParent());
-        Path partial = path.resolveSibling(path.getFileName() + ".partial");
-        if (Files.exists(partial)) throw new IOException("partial contract already exists: " + partial.getFileName());
-        Files.writeString(partial, String.join("\n", new ArrayList<>(lines)) + "\n",
-                StandardCharsets.UTF_8, StandardOpenOption.CREATE_NEW);
-        try (FileChannel channel = FileChannel.open(partial, StandardOpenOption.WRITE)) { channel.force(true); }
-        try {
-            Files.move(partial, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-            try (FileChannel directory = FileChannel.open(path.getParent(), StandardOpenOption.READ)) { directory.force(true); }
-        } catch (AtomicMoveNotSupportedException error) {
-            Files.deleteIfExists(partial);
-            throw new IOException("contract filesystem does not support atomic publication", error);
+    public static final class UnsupportedControlFormat extends IllegalArgumentException {
+        public UnsupportedControlFormat(String message) { super(message); }
+    }
+
+    static void validateControlHeader(Path path, List<String> lines, String magic, int fields) {
+        if (!lines.isEmpty() && !lines.get(0).equals(magic)) {
+            throw new UnsupportedControlFormat("unsupported control contract: " + path.getFileName());
         }
+        if (lines.size() != fields + 1) throw new IllegalArgumentException("invalid control contract: " + path.getFileName());
+    }
+
+    public static boolean regularFileOrAbsent(Path path) throws IOException {
+        try {
+            var attrs = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile()) throw new IOException("Control contract is not a regular file: " + path.getFileName());
+            return true;
+        } catch (java.nio.file.NoSuchFileException missing) {
+            return false;
+        }
+    }
+
+    static byte[] contractBytes(List<String> lines) {
+        return (String.join("\n", lines) + "\n").getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static void writeAtomic(Path path, List<String> lines) throws IOException {
+        DurableControlFile.replace(path, contractBytes(lines));
     }
 }

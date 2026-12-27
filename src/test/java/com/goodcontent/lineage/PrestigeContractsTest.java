@@ -37,6 +37,47 @@ class PrestigeContractsTest {
         assertTrue(Files.notExists(resetPath.resolveSibling("reset-request-v5.tsv.partial")));
     }
 
+    @Test void failedPublicationLeavesOnlyPreexistingFilesAndCanRetry() throws Exception {
+        Path target = temp.resolve("lineage-v5.tsv");
+        Files.createDirectory(target);
+        Path obstruction = target.resolve("keep");
+        Files.writeString(obstruction, "leave intact");
+        Path orphan = temp.resolve("lineage-v5.tsv.partial");
+        Files.writeString(orphan, "unknown previous writer");
+        var lineage = new PrestigeContracts.Lineage("lineage-abc", 3, 3);
+        assertThrows(java.io.IOException.class, () -> PrestigeContracts.writeLineage(target, lineage));
+        try (var entries = Files.list(temp)) {
+            assertEquals(List.of("lineage-v5.tsv", "lineage-v5.tsv.partial"), entries.map(p -> p.getFileName().toString()).sorted().toList());
+        }
+        assertEquals("leave intact", Files.readString(obstruction));
+        Files.delete(obstruction);
+        Files.delete(target);
+        PrestigeContracts.writeLineage(target, lineage);
+        assertEquals(lineage, PrestigeContracts.readLineage(target));
+        assertEquals("unknown previous writer", Files.readString(orphan));
+    }
+
+    @Test void uncertainPrestigeAuthorityDoesNotAuthorizeDiscard() throws Exception {
+        Path marker = temp.resolve("reset-request-v5.tsv");
+        assertFalse(PrestigeService.committedMarkerPresent(temp));
+        Files.createSymbolicLink(marker, temp.resolve("not-mounted"));
+        assertThrows(java.io.IOException.class, () -> PrestigeService.committedMarkerPresent(temp));
+        assertTrue(Files.isSymbolicLink(marker));
+        Path known = Files.writeString(temp.resolve("staged.tsv"), "staged contents");
+        Path other = Files.createDirectory(temp.resolve("perk-state"));
+        assertThrows(java.io.IOException.class, () -> PrestigeService.anyRecoveryArtifact(known, other));
+        var permission = new java.nio.file.AccessDeniedException(known.toString());
+        assertSame(permission, assertThrows(java.io.IOException.class, () -> PrestigeService.checkRecoverableSelection(
+                PrestigeService.Recovery.DISCARD_STAGED, "staged", () -> { throw permission; })));
+        assertEquals("staged contents", Files.readString(known));
+        Path future = Files.writeString(temp.resolve("draft-v5.tsv"), "BC_PRESTIGE_DRAFT_V999\nnew rows\n");
+        assertThrows(java.io.IOException.class, () -> PrestigeService.checkRecoverableSelection(
+                PrestigeService.Recovery.DISCARD_DRAFT, "draft", () -> PrestigeContracts.readDraft(future)));
+        assertEquals("BC_PRESTIGE_DRAFT_V999\nnew rows\n", Files.readString(future));
+        assertEquals(PrestigeService.Recovery.DISCARD_STAGED, PrestigeService.checkRecoverableSelection(
+                PrestigeService.Recovery.DISCARD_STAGED, "staged", () -> { throw new IllegalArgumentException("bad contract"); }).action());
+    }
+
     @Test void preferencesRejectDuplicatesGapsAndOverflow() throws Exception {
         assertThrows(IllegalArgumentException.class, () -> PrestigeContracts.validateBiomes(List.of()));
         assertThrows(IllegalArgumentException.class, () -> PrestigeContracts.validateBiomes(
@@ -72,6 +113,15 @@ class PrestigeContractsTest {
                 "-", "minecraft:plains", "world", true, false));
     }
 
+    @Test void landingUsesTheFirstAvailableBlockAboveTheHeightmapHit() {
+        var column = new net.minecraft.core.BlockPos(80, 0, -51);
+        assertEquals(new net.minecraft.core.BlockPos(80, 64, -51), PrestigeCoordinator.surfaceFeet(column, 63, -64, 320));
+        assertEquals(318, PrestigeCoordinator.surfaceFeet(column, 317, -64, 320).getY());
+        assertNull(PrestigeCoordinator.surfaceFeet(column, 318, -64, 320), "headroom outside build height");
+        assertNull(PrestigeCoordinator.surfaceFeet(column, -65, -64, 320), "empty-column sentinel is not a floor");
+        assertNull(PrestigeCoordinator.surfaceFeet(column, Integer.MAX_VALUE, -64, 320));
+    }
+
     @Test void successorPublicationRequiresAnUninhabitedCandidateAndFinalFeetMatch() {
         assertTrue(PrestigeCoordinator.isUnpublishedCandidate(true, true, true, 0));
         assertFalse(PrestigeCoordinator.isUnpublishedCandidate(false, true, true, 0));
@@ -80,6 +130,49 @@ class PrestigeContractsTest {
         assertFalse(PrestigeCoordinator.isUnpublishedCandidate(true, true, true, 1));
         assertTrue(PrestigeCoordinator.selectedBiomeMatchesFinalFeet("minecraft:plains", "minecraft:plains"));
         assertFalse(PrestigeCoordinator.selectedBiomeMatchesFinalFeet("minecraft:plains", "minecraft:forest"));
+    }
+
+    @Test void anEarlierRequestCheckCannotAuthorizeAnotherAttemptAtPublication() throws Exception {
+        Path path = temp.resolve("successor-request-v5.tsv");
+        writeSuccessor(path, 1);
+        var expected = PrestigeContracts.readSuccessor(path);
+        assertTrue(PrestigeCoordinator.successorRequestMatches(path, expected));
+        writeSuccessor(path, 2);
+        assertFalse(PrestigeCoordinator.successorRequestMatches(path, expected));
+        writeSuccessor(path, 1);
+        Files.writeString(path, Files.readString(path).replace("successor_seed\t7", "successor_seed\t8"));
+        assertFalse(PrestigeCoordinator.successorRequestMatches(path, expected));
+        Files.delete(path);
+        assertFalse(PrestigeCoordinator.successorRequestMatches(path, expected));
+    }
+
+    @Test void durableHabitationMarkerDisqualifiesEvenAnOtherwiseEmptySave() throws Exception {
+        Path marker = PrestigeCoordinator.successorCandidateInhabitedMarker(temp.resolve("world"));
+        assertTrue(PrestigeCoordinator.isUnpublishedCandidate(true, true, true, 0));
+        assertTrue(PrestigeCoordinator.noHabitationMarker(marker));
+        PrestigeContracts.writeCandidateInhabited(marker,
+                new PrestigeContracts.CandidateInhabited("lineage-abc", "transaction-abc", 1));
+        assertFalse(PrestigeCoordinator.noHabitationMarker(marker));
+        Files.delete(marker);
+        Files.createSymbolicLink(marker, marker.resolveSibling("unknown-volume"));
+        assertThrows(java.io.IOException.class, () -> PrestigeCoordinator.noHabitationMarker(marker));
+    }
+
+    @Test void primaryHealthIsLastAndAnExistingResultCannotBeRequalified() throws Exception {
+        Path health = temp.resolve("health-result-v5.tsv");
+        Path perks = temp.resolve("perk-health-v3.tsv");
+        assertThrows(java.io.IOException.class, () -> PrestigeCoordinator.publishHealthReceipts(health, () -> {
+            throw new java.nio.file.AccessDeniedException(perks.toString());
+        }, () -> Files.writeString(health, "healthy")));
+        assertFalse(Files.exists(health));
+        PrestigeCoordinator.publishHealthReceipts(health, () -> {
+            Files.writeString(perks, "perks published");
+            assertFalse(Files.exists(health));
+        }, () -> Files.writeString(health, "healthy"));
+        assertThrows(java.io.IOException.class, () -> PrestigeCoordinator.publishHealthReceipts(health,
+                () -> fail("must not republish details of completed attempt"), () -> fail("must not overwrite primary")));
+        assertEquals("healthy", Files.readString(health));
+        assertEquals("perks published", Files.readString(perks));
     }
 
     @Test void firstGenerationUsesSafeTemperateDefaults() {

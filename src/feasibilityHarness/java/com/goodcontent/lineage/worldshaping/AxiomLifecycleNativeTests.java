@@ -5,6 +5,7 @@ import com.goodcontent.lineage.PrestigeRegistry;
 import com.goodcontent.lineage.PrestigeService;
 import com.goodcontent.lineage.WorldCondenserAssembly;
 import com.goodcontent.lineage.WorldCondenserMenu;
+import com.goodcontent.lineage.feasibility.LifecycleFixtureGuard;
 import com.goodcontent.lineage.worldshaping.inheritance.InheritanceAdapters;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
@@ -73,12 +74,13 @@ public final class AxiomLifecycleNativeTests {
         MinecraftServer server = helper.getLevel().getServer();
         check(server.isDedicatedServer(), "Dedicated server is mandatory");
         check(helper.getLevel() == server.overworld(), "Run sequential lifecycle fixture in the ordinary overworld GameTest level");
+        Path disposableRoot = LifecycleFixtureGuard.requireDisposable(server);
         // The fixture must not erase a real delivery that is currently pinned by production.
         Optional<AxiomContracts.Build> originalActive = WorldAxiomService.active(server);
         if (originalActive.isPresent()) for (var entry : AxiomJournal.open(server).receipts().entrySet())
             if (Set.of("ark", "familiars_name").contains(entry.getKey()))
                 check(entry.getValue().state().equals("released"), "Refuse fixture while existing real entities are pinned");
-        try (Fixture f = new Fixture(helper, originalActive)) {
+        try (Fixture f = new Fixture(helper, originalActive, disposableRoot)) {
             try {
                 f.isolate();
                 f.accessAndDrafts();
@@ -111,14 +113,15 @@ public final class AxiomLifecycleNativeTests {
         final List<String> phases = new ArrayList<>();
         final String lineage = "fixture-" + UUID.randomUUID();
         final String transaction = "fixture-" + UUID.randomUUID();
-        final Path control, snapshot, journal, projection, lineagePath, evidenceRoot;
+        final Path control, snapshot, journal, projection, lineagePath, evidenceRoot, disposableRoot;
         final Set<Path> originalControlFiles;
         FakePlayer operator, otherOperator, nonOperator;
         AxiomContracts.Build committed;
         boolean mutated, bodyPassed;
 
-        Fixture(GameTestHelper h, Optional<AxiomContracts.Build> originalActive) throws IOException {
+        Fixture(GameTestHelper h, Optional<AxiomContracts.Build> originalActive, Path disposableRoot) throws IOException {
             this.server = h.getLevel().getServer(); this.level = h.getLevel();
+            this.disposableRoot = disposableRoot;
             this.condenser = h.absolutePos(new BlockPos(3, 4, 3)); this.originalActive = originalActive;
             this.control = PrestigeService.control(server);
             this.snapshot = server.getWorldPath(LevelResource.ROOT).resolve(WorldAxiomService.SNAPSHOT);
@@ -126,6 +129,7 @@ public final class AxiomLifecycleNativeTests {
             this.projection = server.getServerDirectory().toPath().resolve("kubejs/config/world_axioms_runtime.json");
             this.lineagePath = PrestigeService.state(server).resolve("lineage-v5.tsv");
             this.evidenceRoot = server.getServerDirectory().toPath().resolve("world-axiom-lifecycle-evidence").resolve(transaction);
+            LifecycleFixtureGuard.requireOwnedPath(disposableRoot, evidenceRoot);
             originalControlFiles = treeFiles(control);
             for (Path p : originalControlFiles) remember(p);
             for (Path p : List.of(snapshot, journal, projection, lineagePath, server.getPlayerList().getOps().getFile().toPath(),
@@ -381,7 +385,7 @@ public final class AxiomLifecycleNativeTests {
 
         void remember(Path path) throws IOException {
             Path p = path.toAbsolutePath().normalize();
-            if (Files.isSymbolicLink(p)) throw new IOException("Refuse lifecycle fixture file symlink: " + p);
+            LifecycleFixtureGuard.requireOwnedPath(disposableRoot, p);
             if (!files.containsKey(p)) files.put(p, Files.exists(p) ? Files.readAllBytes(p) : null);
         }
         void phase(String name) { phases.add(name); System.out.println("WLM_AXIOM_LIFECYCLE phase=" + name + " PASS"); }

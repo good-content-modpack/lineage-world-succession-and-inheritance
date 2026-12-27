@@ -1,5 +1,6 @@
 package com.goodcontent.lineage.worldshaping;
 
+import com.goodcontent.lineage.PrestigeContracts;
 import com.goodcontent.lineage.PrestigeMod;
 import com.goodcontent.lineage.PrestigeService;
 import com.goodcontent.lineage.WorldCondenserMenu;
@@ -14,7 +15,6 @@ import net.minecraftforge.event.server.ServerStartedEvent;
 import net.minecraftforge.event.server.ServerStoppedEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.network.NetworkHooks;
-import java.nio.file.Files;
 
 /** Runtime binding and read-only command entry; physical menu is still mandatory for mutations. */
 public final class WorldAxiomLifecycle {
@@ -26,7 +26,7 @@ public final class WorldAxiomLifecycle {
         try {
             WorldAxiomService.active(server); // validates immutable boot projection before any health is published
             AxiomClaims.recover(server);
-            if (!Files.exists(WorldAxiomService.control(server, "successor-request-v5.tsv"))) {
+            if (!PrestigeContracts.regularFileOrAbsent(WorldAxiomService.control(server, "successor-request-v5.tsv"))) {
                 WorldAxiomService.applyWorld(server, server.overworld().getSharedSpawnPos());
             }
         } catch (Exception error) {

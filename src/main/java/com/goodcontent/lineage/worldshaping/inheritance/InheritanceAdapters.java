@@ -124,18 +124,14 @@ public final class InheritanceAdapters {
         validate(level.getServer(), id, payload);
         require(transaction != null && !transaction.isBlank() && transaction.length() <= 256, "Invalid transaction");
         require(!id.equals("seed_covenant") && !id.equals("patient_hive"), "Item inheritance requires root-owned durable communal escrow via items()");
-        List<String> slots = id.equals("ark") ? List.of("first", "second") : List.of("wolf");
+        List<String> slots = entitySlots(id);
         for (int i = 0; i < slots.size(); i++) {
             String slot = slots.get(i);
             CompoundTag data = id.equals("ark") ? payload.getCompound(slot) : payload;
             UUID uuid = restoredUuid(transaction, id, slot);
             // Load the journaled initial spawn chunk before looking up a replayed entity.
             level.getChunk(anchor.offset(i * 2, 0, 0));
-            Entity existing = find(level.getServer(), uuid);
-            if (existing != null) {
-                require(existing.level() == level && (id.equals("ark") ? CattleInheritance.matches(existing, data) : matchesWolf(existing, data)), "Restoration UUID collision or changed entity");
-                continue;
-            }
+            if (existingEntity(level, id, slot, data, uuid) != null) continue;
             Entity entity;
             if (id.equals("ark")) entity = CattleInheritance.restore(level, data);
             else {
@@ -167,6 +163,38 @@ public final class InheritanceAdapters {
 
     public static UUID restoredUuid(String transaction, String id, String slot) {
         return InheritanceIdentity.restoredUuid(transaction, id, slot);
+    }
+
+    public static List<String> entitySlots(String id) {
+        return switch (id) {
+            case "ark" -> List.of("first", "second");
+            case "familiars_name" -> List.of("wolf");
+            default -> throw invalid("Not an entity inheritance");
+        };
+    }
+
+    public static EntityType<?> entityType(String id) {
+        return id.equals("ark") ? CattleInheritance.type() : EntityType.WOLF;
+    }
+
+    public static Entity existingEntity(ServerLevel level, String id, String slot, CompoundTag data, UUID uuid) {
+        Entity existing = null;
+        for (ServerLevel candidate : level.getServer().getAllLevels()) {
+            Entity found = candidate.getEntity(uuid);
+            if (found == null) continue;
+            require(existing == null && matchesRestored(found, level, id, slot, data, uuid),
+                    "Restoration UUID collision or changed entity; conflicting entity left intact");
+            existing = found;
+        }
+        return existing;
+    }
+
+    public static boolean matchesRestored(Entity entity, ServerLevel level, String id, String slot, CompoundTag data, UUID uuid) {
+        return entity.isAlive() && entity.getUUID().equals(uuid) && entity.level() == level && switch (id) {
+            case "ark" -> (slot.equals("first") || slot.equals("second")) && CattleInheritance.matches(entity, data);
+            case "familiars_name" -> slot.equals("wolf") && matchesWolf(entity, data);
+            default -> false;
+        };
     }
 
     private static boolean matchesWolf(Entity entity, CompoundTag data) {

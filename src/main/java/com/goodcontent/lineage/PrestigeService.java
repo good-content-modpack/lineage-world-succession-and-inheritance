@@ -1,6 +1,8 @@
 package com.goodcontent.lineage;
 
 import com.goodcontent.lineage.api.event.SchematicPublishedEvent;
+import com.goodcontent.lineage.worldshaping.AxiomContracts;
+import com.goodcontent.lineage.worldshaping.WorldAxiomService;
 
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
@@ -162,7 +164,7 @@ public final class PrestigeService {
         PrestigePerks.Build build = PrestigePerks.draft(server);
         com.goodcontent.lineage.worldshaping.WorldAxiomService.draft(server);
         Path path = control(server).resolve("draft-v5.tsv");
-        if (!Files.isRegularFile(path)) {
+        if (!PrestigeContracts.regularFileOrAbsent(path)) {
             if (!build.biomes().isEmpty()) throw new IllegalStateException("prestige draft contracts are incomplete");
             return new Selection(build, build.biomes(), defaultAuthor);
         }
@@ -174,7 +176,7 @@ public final class PrestigeService {
     private static Selection stagedSelection(MinecraftServer server, PrestigeContracts.Lineage lineage,
                                              String currentWorld) throws IOException {
         Path path = control(server).resolve("staged-request-v5.tsv");
-        if (!Files.isRegularFile(path) || !Files.isRegularFile(PrestigePerks.stagedPath(server))) {
+        if (!PrestigeContracts.regularFileOrAbsent(path) || !PrestigeContracts.regularFileOrAbsent(PrestigePerks.stagedPath(server))) {
             throw new IllegalStateException("staged prestige contracts are incomplete");
         }
         PrestigeContracts.Staged staged = PrestigeContracts.readStaged(path);
@@ -230,41 +232,61 @@ public final class PrestigeService {
         try {
             return diagnoseRecovery(server, lineage(server), worldName(server));
         } catch (Exception error) {
-            return new RecoveryDiagnostic(Recovery.NONE, "");
+            return new RecoveryDiagnostic(Recovery.NONE, "Prestige state is unavailable; no in-game discard is authorized");
         }
     }
 
     private static RecoveryDiagnostic diagnoseRecovery(MinecraftServer server, PrestigeContracts.Lineage lineage,
-                                                       String currentWorld) {
+                                                       String currentWorld) throws IOException {
         Path control = control(server);
-        if (Files.exists(control.resolve("reset-request-v5.tsv"))
-                || Files.exists(control.resolve("successor-request-v5.tsv"))) {
-            return new RecoveryDiagnostic(Recovery.NONE, "");
-        }
-        boolean stagedArtifacts = Files.exists(control.resolve("staged-request-v5.tsv"))
-                || Files.exists(PrestigePerks.stagedPath(server))
-                || Files.exists(com.goodcontent.lineage.worldshaping.WorldAxiomService.control(server,
+        if (committedMarkerPresent(control)) return new RecoveryDiagnostic(Recovery.NONE, "");
+        boolean stagedArtifacts = anyRecoveryArtifact(control.resolve("staged-request-v5.tsv"),
+                PrestigePerks.stagedPath(server), com.goodcontent.lineage.worldshaping.WorldAxiomService.control(server,
                         com.goodcontent.lineage.worldshaping.WorldAxiomService.STAGED));
         if (stagedArtifacts) {
-            try {
-                stagedSelection(server, lineage, currentWorld);
-                return new RecoveryDiagnostic(Recovery.NONE, "");
-            } catch (Exception error) {
-                return recoverable(Recovery.DISCARD_STAGED, "staged prestige state", error);
-            }
+            return checkRecoverableSelection(Recovery.DISCARD_STAGED, "staged prestige state",
+                    () -> stagedSelection(server, lineage, currentWorld));
         }
-        boolean draftArtifacts = Files.exists(control.resolve("draft-v5.tsv"))
-                || Files.exists(PrestigePerks.draftPath(server))
-                || Files.exists(com.goodcontent.lineage.worldshaping.WorldAxiomService.control(server,
+        boolean draftArtifacts = anyRecoveryArtifact(control.resolve("draft-v5.tsv"), PrestigePerks.draftPath(server),
+                com.goodcontent.lineage.worldshaping.WorldAxiomService.control(server,
                         com.goodcontent.lineage.worldshaping.WorldAxiomService.DRAFT));
         if (draftArtifacts) {
-            try {
-                draftSelection(server, lineage, currentWorld, "Operator");
-            } catch (Exception error) {
-                return recoverable(Recovery.DISCARD_DRAFT, "prestige draft state", error);
-            }
+            // Draft resolution may consult active perks. Never discard a draft because
+            // its fallback authority is missing for a promoted world or unreadable.
+            PrestigePerks.requireActiveAuthority(server, lineage);
+            return checkRecoverableSelection(Recovery.DISCARD_DRAFT, "prestige draft state",
+                    () -> draftSelection(server, lineage, currentWorld, "Operator"));
         }
         return new RecoveryDiagnostic(Recovery.NONE, "");
+    }
+
+    public static boolean committedMarkerPresent(Path control) throws IOException {
+        return PrestigeContracts.regularFileOrAbsent(control.resolve("reset-request-v5.tsv"))
+                || PrestigeContracts.regularFileOrAbsent(control.resolve("successor-request-v5.tsv"));
+    }
+
+    public static void requireUncommitted(Path control) throws IOException {
+        if (committedMarkerPresent(control)) throw new Rejected("a committed or active successor transaction owns this control state");
+    }
+
+    static boolean anyRecoveryArtifact(Path... paths) throws IOException {
+        boolean any = false;
+        for (Path path : paths) any |= PrestigeContracts.regularFileOrAbsent(path);
+        return any;
+    }
+
+    @FunctionalInterface
+    interface RecoverySelection { void validate() throws IOException; }
+
+    static RecoveryDiagnostic checkRecoverableSelection(Recovery action, String label, RecoverySelection validate) throws IOException {
+        try {
+            validate.validate();
+            return new RecoveryDiagnostic(Recovery.NONE, "");
+        } catch (PrestigeContracts.UnsupportedControlFormat error) {
+            throw new IOException("Unsupported prestige state; preserving control records", error);
+        } catch (IllegalArgumentException | IllegalStateException error) {
+            return recoverable(action, label, error);
+        }
     }
 
     private static RecoveryDiagnostic recoverable(Recovery action, String label, Exception error) {
@@ -279,22 +301,20 @@ public final class PrestigeService {
         requireOperator(player);
         requireCondenser(player, interfacePos);
         MinecraftServer server = player.server;
-        RecoveryDiagnostic recovery = diagnoseRecovery(server);
+        RecoveryDiagnostic recovery = diagnoseRecovery(server, lineage(server), worldName(server));
         if (recovery.action() == Recovery.NONE) throw new IllegalStateException("no invalid uncommitted prestige state exists");
-        if (Files.exists(control(server).resolve("reset-request-v5.tsv"))
-                || Files.exists(control(server).resolve("successor-request-v5.tsv"))) {
+        if (committedMarkerPresent(control(server))) {
             throw new IllegalStateException("committed prestige state cannot be discarded in-game");
         }
         if (recovery.action() == Recovery.DISCARD_STAGED) {
             Files.deleteIfExists(control(server).resolve("staged-request-v5.tsv"));
             Files.deleteIfExists(PrestigePerks.stagedPath(server));
             com.goodcontent.lineage.worldshaping.WorldAxiomService.cancel(server);
-            recovery = diagnoseRecovery(server);
-        }
-        if (recovery.action() == Recovery.DISCARD_DRAFT) {
+        } else if (recovery.action() == Recovery.DISCARD_DRAFT) {
             Files.deleteIfExists(control(server).resolve("draft-v5.tsv"));
             Files.deleteIfExists(PrestigePerks.draftPath(server));
-            com.goodcontent.lineage.worldshaping.WorldAxiomService.discardDraft(server);
+            Files.deleteIfExists(com.goodcontent.lineage.worldshaping.WorldAxiomService.control(server,
+                    com.goodcontent.lineage.worldshaping.WorldAxiomService.DRAFT));
         }
     }
 
@@ -305,8 +325,9 @@ public final class PrestigeService {
 
     public static void saveDraft(MinecraftServer server, List<String> biomes, String author) throws IOException {
         requirePrestigeReset(server);
-        if (Files.exists(control(server).resolve("staged-request-v5.tsv"))
-                || Files.exists(control(server).resolve("reset-request-v5.tsv"))) {
+        Path control = control(server);
+        requireUncommitted(control);
+        if (PrestigeContracts.regularFileOrAbsent(control.resolve("staged-request-v5.tsv"))) {
             throw new Rejected("prestige selection is locked");
         }
         validateUserArgument(() -> PrestigeContracts.validateBiomes(biomes));
@@ -351,20 +372,24 @@ public final class PrestigeService {
 
     public static void stage(MinecraftServer server) throws IOException {
         requirePrestigeReset(server);
-        if (Files.exists(control(server).resolve("reset-request-v5.tsv"))) throw new Rejected("reset already committed");
-        Path draftPath = control(server).resolve("draft-v5.tsv");
-        if (!Files.isRegularFile(draftPath)) {
+        Path control = control(server);
+        requireUncommitted(control);
+        if (anyRecoveryArtifact(control.resolve("staged-request-v5.tsv"), PrestigePerks.stagedPath(server),
+                control.resolve(com.goodcontent.lineage.worldshaping.WorldAxiomService.STAGED))) {
+            throw new Rejected("cancel or recover the existing staged state before restaging");
+        }
+        Path draftPath = control.resolve("draft-v5.tsv");
+        if (!PrestigeContracts.regularFileOrAbsent(draftPath)) {
             throw new Rejected("no prestige draft exists; select biomes first with /lineage select <biomes>");
         }
         PrestigeContracts.Draft draft = PrestigeContracts.readDraft(draftPath);
         PrestigeContracts.Lineage lineage = lineage(server);
-        if (!draft.lineageId().equals(lineage.lineageId()) || draft.generation() != lineage.generation()
-                || !draft.worldName().equals(worldName(server))) {
-            throw new IllegalStateException("draft identity is stale");
-        }
-        if (!allowedBiomes(server).containsAll(draft.biomes())) throw new IllegalStateException("draft biome is no longer allowlisted");
+        PrestigePerks.Build perks = PrestigePerks.draft(server);
+        validateDraftSelection(lineage, worldName(server), draft, perks);
+        if (!allowedBiomes(server, perks).containsAll(draft.biomes())) throw new IllegalStateException("draft biome is no longer allowlisted");
+        PrestigePerks.validateBuild(server, perks);
         com.goodcontent.lineage.worldshaping.WorldAxiomService.stage(server);
-        PrestigePerks.stage(server, draft.biomes());
+        PrestigePerks.writeStaged(server, perks);
         PrestigeContracts.writeStaged(control(server).resolve("staged-request-v5.tsv"), new PrestigeContracts.Staged(
                 draft.lineageId(), draft.generation(), draft.biomes(), draft.author(), draft.worldName()));
         observed("prestige.stage", "written", "staged_request_published");
@@ -386,11 +411,16 @@ public final class PrestigeService {
 
     public static void cancel(MinecraftServer server) throws IOException {
         requirePrestigeReset(server);
-        if (Files.exists(control(server).resolve("reset-request-v5.tsv"))) throw new Rejected("committed reset cannot be cancelled in-game");
-        Files.deleteIfExists(control(server).resolve("staged-request-v5.tsv"));
-        PrestigePerks.cancel(server);
-        com.goodcontent.lineage.worldshaping.WorldAxiomService.cancel(server);
+        Path control = control(server);
+        cancelStagedFiles(control, control.resolve("staged-request-v5.tsv"), PrestigePerks.stagedPath(server),
+                com.goodcontent.lineage.worldshaping.WorldAxiomService.control(server, com.goodcontent.lineage.worldshaping.WorldAxiomService.STAGED));
         observed("prestige.stage", "cancelled", "uncommitted_request");
+    }
+
+    static void cancelStagedFiles(Path control, Path... staged) throws IOException {
+        requireUncommitted(control);
+        anyRecoveryArtifact(staged); // Validate every target before unlinking any.
+        for (Path path : staged) Files.deleteIfExists(path);
     }
 
     public static String commit(ServerPlayer player, BlockPos interfacePos) throws IOException {
@@ -402,10 +432,14 @@ public final class PrestigeService {
     public static String commit(MinecraftServer server) throws IOException {
         requirePrestigeReset(server);
         String currentWorld = worldName(server);
-        Path resetPath = control(server).resolve("reset-request-v5.tsv");
-        if (Files.exists(resetPath)) throw new Rejected("reset already committed");
-        Path stagedPath = control(server).resolve("staged-request-v5.tsv");
-        if (!Files.isRegularFile(stagedPath)) {
+        Path control = control(server);
+        Path resetPath = control.resolve("reset-request-v5.tsv");
+        if (PrestigeContracts.regularFileOrAbsent(control.resolve("successor-request-v5.tsv"))) {
+            throw new Rejected("the successor transaction already owns this control state");
+        }
+        if (PrestigeContracts.regularFileOrAbsent(resetPath)) return confirmInstalledReset(server, resetPath);
+        Path stagedPath = control.resolve("staged-request-v5.tsv");
+        if (!PrestigeContracts.regularFileOrAbsent(stagedPath)) {
             throw new Rejected("no staged prestige request exists; run /lineage stage first");
         }
         PrestigeContracts.Staged staged = PrestigeContracts.readStaged(stagedPath);
@@ -414,22 +448,93 @@ public final class PrestigeService {
                 || !staged.worldName().equals(currentWorld)) {
             throw new IllegalStateException("staged identity is stale");
         }
-        String transaction = PrestigeContracts.newTransactionId();
+        Path lawsPath = control.resolve(WorldAxiomService.RESET);
+        Path bindingPath = worldBindingPath(server);
+        var oldBinding = PrestigeContracts.regularFileOrAbsent(bindingPath) ? PrestigeContracts.readWorldBinding(bindingPath) : null;
+        var oldLaws = PrestigeContracts.regularFileOrAbsent(lawsPath) ? AxiomContracts.read(lawsPath) : null;
+        String oldPerkTransaction = PrestigePerks.installedResetTransaction(server);
+        String prior = commonTransaction(oldBinding == null ? null : oldBinding.transactionId(),
+                oldLaws == null ? null : oldLaws.transaction(), oldPerkTransaction);
+        String transaction = prior == null ? PrestigeContracts.newTransactionId() : prior;
         long oldSeed = server.overworld().getSeed();
-        com.goodcontent.lineage.worldshaping.WorldAxiomService.commit(server, transaction);
-        PrestigePerks.commit(server, transaction, staged.biomes());
-        PrestigeContracts.writeWorldBinding(worldBindingPath(server), new PrestigeContracts.WorldBinding(
-                lineage.lineageId(), lineage.generation(), transaction, staged.worldName(), oldSeed, staged.biomes()));
-        PrestigeContracts.writeReset(resetPath, new PrestigeContracts.Reset(lineage.lineageId(), lineage.generation(),
-                transaction, staged.worldName(), oldSeed, staged.biomes()));
+        var reset = new PrestigeContracts.Reset(lineage.lineageId(), lineage.generation(), transaction,
+                staged.worldName(), oldSeed, staged.biomes());
+        var binding = bindingFor(reset);
+        var laws = WorldAxiomService.prepareCommit(server, transaction);
+        var perks = PrestigePerks.prepareCommit(server, staged.biomes());
+        // An interrupted attempt can resume with its original transaction, but none of its
+        // already published outputs may be overwritten or reinterpreted as a different plan.
+        if (oldBinding != null && !oldBinding.equals(binding)) throw new IOException("Prior world binding does not belong to this staged reset");
+        if (oldLaws != null && !oldLaws.equals(laws)) throw new IOException("Prior world-law reset differs from this staged reset");
+        if (oldPerkTransaction != null && !PrestigePerks.reset(server, reset).equals(perks)) throw new IOException("Prior perk reset differs from this staged reset");
+        if (oldBinding != null) PrestigeContracts.confirmWorldBinding(bindingPath, binding);
+        if (oldLaws != null) DurableControlFile.confirm(lawsPath, AxiomContracts.encode(laws));
+        if (oldPerkTransaction != null) PrestigePerks.confirmReset(server, perks, transaction);
+        if (oldLaws == null) AxiomContracts.write(lawsPath, laws);
+        if (oldPerkTransaction == null) PrestigePerks.writeReset(server, perks, transaction);
+        if (oldBinding == null) PrestigeContracts.writeWorldBinding(bindingPath, binding);
+        PrestigeContracts.writeReset(resetPath, reset);
+        return scheduleCommittedReset(server, reset);
+    }
+
+    private static String confirmInstalledReset(MinecraftServer server, Path resetPath) throws IOException {
+        var reset = PrestigeContracts.readReset(resetPath);
+        Path bindingPath = worldBindingPath(server);
+        Path lawsPath = control(server).resolve(WorldAxiomService.RESET);
+        var binding = PrestigeContracts.readWorldBinding(bindingPath);
+        var laws = AxiomContracts.read(lawsPath);
+        validateInstalledSource(reset, binding, laws, lineage(server), worldName(server), server.overworld().getSeed());
+        var perks = PrestigePerks.reset(server, reset);
+        PrestigeContracts.confirmWorldBinding(bindingPath, binding);
+        DurableControlFile.confirm(lawsPath, AxiomContracts.encode(laws));
+        PrestigePerks.confirmReset(server, perks, reset.transactionId());
+        PrestigeContracts.confirmReset(resetPath, reset);
+        return scheduleCommittedReset(server, reset);
+    }
+
+    private static PrestigeContracts.WorldBinding bindingFor(PrestigeContracts.Reset reset) {
+        return new PrestigeContracts.WorldBinding(reset.lineageId(), reset.baseGeneration(), reset.transactionId(),
+                reset.worldName(), reset.oldSeed(), reset.biomes());
+    }
+
+    static String commonTransaction(String... ids) throws IOException {
+        String expected = null;
+        for (String id : ids) {
+            if (id == null) continue;
+            PrestigeContracts.validateId("transaction ID", id);
+            if (expected != null && !expected.equals(id)) throw new IOException("Interrupted reset records belong to different transactions; leaving all files intact");
+            expected = id;
+        }
+        return expected;
+    }
+
+    static void validateInstalledSource(PrestigeContracts.Reset reset, PrestigeContracts.WorldBinding binding,
+                                        AxiomContracts.Build laws, PrestigeContracts.Lineage lineage,
+                                        String world, long seed) throws IOException {
+        if (!reset.lineageId().equals(lineage.lineageId()) || reset.baseGeneration() != lineage.generation()
+                || !reset.worldName().equals(world) || reset.oldSeed() != seed || !bindingFor(reset).equals(binding)
+                || !laws.phase().equals("committed") || !laws.lineage().equals(reset.lineageId())
+                || laws.baseGeneration() != reset.baseGeneration() || !laws.sourceWorld().equals(world)
+                || !laws.transaction().equals(reset.transactionId())) {
+            throw new IOException("Installed reset does not exactly bind this current source save");
+        }
+    }
+
+    private static String scheduleCommittedReset(MinecraftServer server, PrestigeContracts.Reset reset) {
+        String transaction = reset.transactionId();
         if (PlaytestDiagnostics.LOG.enabled("prestige")) PlaytestDiagnostics.LOG.event("prestige", "prestige.commit", "server",
                 "reset_request_written", "awaiting_normal_halt", () -> com.goodcontent.lineage.diagnostics.PlaytestLog.fields(
-                    "transaction", transaction, "generation", lineage.generation()));
-        // The scheduled clean halt performs Minecraft's normal player/world flush. Doing a second synchronous
-        // save here can exceed the watchdog in a large pack; the supervisor cannot archive until that halt exits.
+                    "transaction", transaction, "generation", reset.baseGeneration()));
+        // Only a fully bound, durable reset marker may request Minecraft's normal save/stop.
         PrestigeCoordinator.scheduleStop();
-        Files.deleteIfExists(control(server).resolve("staged-request-v5.tsv"));
-        Files.deleteIfExists(control(server).resolve("draft-v5.tsv"));
+        for (String name : List.of("staged-request-v5.tsv", "draft-v5.tsv")) {
+            Path path = control(server).resolve(name);
+            try {
+                if (PrestigeContracts.regularFileOrAbsent(path)) Files.deleteIfExists(path);
+            } catch (IOException failure) {
+                PrestigeMod.LOGGER.warn("Committed reset retained retired control {}", path, failure);
+            }
+        }
         return transaction;
     }
 
@@ -462,8 +567,12 @@ public final class PrestigeService {
         }
     }
 
-    private static void requireOperator(ServerPlayer player) {
-        if (!player.hasPermissions(4)) throw new RejectedArgument("permission level 4 required");
+    static void requireOperator(ServerPlayer player) {
+        requireOperator(player.hasPermissions(4));
+    }
+
+    static void requireOperator(boolean operator) {
+        if (!operator) throw new RejectedArgument("permission level 4 required");
     }
 
     public static String worldName(MinecraftServer server) {

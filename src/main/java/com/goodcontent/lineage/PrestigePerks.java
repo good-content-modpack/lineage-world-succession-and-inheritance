@@ -6,10 +6,8 @@ import net.minecraft.server.level.ServerPlayer;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
@@ -121,7 +119,7 @@ public final class PrestigePerks {
         PrestigeService.requirePrestigeReset(server);
         PrestigeContracts.Lineage lineage = PrestigeService.lineage(server);
         Path path = draftPath(server);
-        if (Files.isRegularFile(path)) return readBuild(path, DRAFT_MAGIC, lineage, lineage.generation(), false);
+        if (PrestigeContracts.regularFileOrAbsent(path)) return readBuild(path, DRAFT_MAGIC, lineage, lineage.generation(), false);
         return new Build(lineage.lineageId(), lineage.generation(), readActive(server, lineage), List.of());
     }
 
@@ -160,7 +158,10 @@ public final class PrestigePerks {
         catch (IllegalArgumentException rejection) { throw new PrestigeService.RejectedArgument(rejection); }
     }
 
-    public static void toggle(ServerPlayer player, String id) throws IOException { requireEditable(player); toggle(player.server, id); }
+    public static void toggle(ServerPlayer player, String id) throws IOException {
+        PrestigeService.requireOperator(player);
+        toggle(player.server, id);
+    }
 
     public static void toggle(MinecraftServer server, String id) throws IOException {
         requireEditable(server);
@@ -200,19 +201,28 @@ public final class PrestigePerks {
                 current.perks(), biomes), null);
     }
 
-    public static void stage(MinecraftServer server, List<String> biomes) throws IOException {
-        Build build = draft(server);
-        if (!build.biomes().equals(biomes)) build = new Build(build.lineageId(), build.baseGeneration(), build.perks(), biomes);
-        validateBuild(server, build); writeBuild(stagedPath(server), STAGED_MAGIC, build, null);
+    static void writeStaged(MinecraftServer server, Build validated) throws IOException {
+        writeBuild(stagedPath(server), STAGED_MAGIC, validated, null);
     }
-    public static void cancel(MinecraftServer server) throws IOException {
-        PrestigeService.requirePrestigeReset(server);
-        Files.deleteIfExists(stagedPath(server));
-    }
-    public static void commit(MinecraftServer server, String transaction, List<String> biomes) throws IOException {
+    static Build prepareCommit(MinecraftServer server, List<String> biomes) throws IOException {
         Build build = staged(server);
         if (!build.biomes().equals(biomes)) throw new IllegalStateException("staged biome preferences changed");
-        validateBuild(server, build); writeBuild(resetPath(server), RESET_MAGIC, build, transaction);
+        validateBuild(server, build);
+        return build;
+    }
+    static void writeReset(MinecraftServer server, Build build, String transaction) throws IOException {
+        writeBuild(resetPath(server), RESET_MAGIC, build, transaction);
+    }
+    static String installedResetTransaction(MinecraftServer server) throws IOException {
+        Path path = resetPath(server);
+        if (!PrestigeContracts.regularFileOrAbsent(path)) return null;
+        String transaction = readFields(path, RESET_MAGIC, List.of("lineage", "base_generation", "target_generation",
+                "transaction", "perks", "biome_1", "biome_2", "biome_3")).get("transaction");
+        PrestigeContracts.validateId("transaction ID", transaction);
+        return transaction;
+    }
+    static void confirmReset(MinecraftServer server, Build build, String transaction) throws IOException {
+        DurableControlFile.confirm(resetPath(server), PrestigeContracts.contractBytes(buildLines(RESET_MAGIC, build, transaction)));
     }
 
     public static void writeHealth(MinecraftServer server, PrestigeContracts.Successor successor, Build build,
@@ -256,7 +266,7 @@ public final class PrestigePerks {
         return List.copyOf(values);
     }
 
-    private static void validateBuild(MinecraftServer server, Build build) throws IOException {
+    static void validateBuild(MinecraftServer server, Build build) throws IOException {
         validateShape(build);
         List<String> allowed = allowedBiomes(server, build);
         PrestigeContracts.validateBiomes(build.biomes());
@@ -288,16 +298,18 @@ public final class PrestigePerks {
         if (perks.contains(child) && !perks.contains(parent)) throw new IllegalArgumentException(child.id() + " requires " + parent.id());
     }
 
-    private static void requireEditable(ServerPlayer player) {
-        requireEditable(player.server);
-    }
-    private static void requireEditable(MinecraftServer server) {
-        if (Files.exists(stagedPath(server)) || Files.exists(PrestigeService.control(server).resolve("reset-request-v5.tsv"))) throw new PrestigeService.Rejected("perk build is locked by a staged reset");
+    private static void requireEditable(MinecraftServer server) throws IOException {
+        Path control = PrestigeService.control(server);
+        PrestigeService.requireUncommitted(control);
+        if (PrestigeContracts.regularFileOrAbsent(stagedPath(server))
+                || PrestigeContracts.regularFileOrAbsent(control.resolve("staged-request-v5.tsv"))) {
+            throw new PrestigeService.Rejected("perk build is locked by a staged reset");
+        }
     }
 
     private static EnumSet<Perk> readActive(MinecraftServer server, PrestigeContracts.Lineage lineage) throws IOException {
         Path path = activePath(server);
-        if (!Files.isRegularFile(path)) {
+        if (!PrestigeContracts.regularFileOrAbsent(path)) {
             if (lineage.generation() == 0) return EnumSet.noneOf(Perk.class);
             throw new IllegalStateException("active perk state is missing for a prestiged lineage");
         }
@@ -306,6 +318,10 @@ public final class PrestigePerks {
         EnumSet<Perk> perks = parsePerks(fields.get("perks"));
         validatePaidSet(perks, (int) Math.min(MAX_POINTS, lineage.generation()));
         return perks;
+    }
+
+    static void requireActiveAuthority(MinecraftServer server, PrestigeContracts.Lineage lineage) throws IOException {
+        if (!PrestigeContracts.regularFileOrAbsent(draftPath(server))) readActive(server, lineage);
     }
 
     private static Build readBuild(Path path, String magic, PrestigeContracts.Lineage lineage, long baseGeneration, boolean transaction) throws IOException {
@@ -328,6 +344,9 @@ public final class PrestigePerks {
     }
 
     private static void writeBuild(Path path, String magic, Build build, String transaction) throws IOException {
+        writeAtomic(path, buildLines(magic, build, transaction));
+    }
+    private static List<String> buildLines(String magic, Build build, String transaction) {
         validateShape(build);
         List<String> lines = new ArrayList<>(List.of(magic, "lineage\t" + build.lineageId(), "base_generation\t" + build.baseGeneration(), "target_generation\t" + build.targetGeneration()));
         if (transaction != null) { PrestigeContracts.validateId("transaction ID", transaction); lines.add("transaction\t" + transaction); }
@@ -335,12 +354,12 @@ public final class PrestigePerks {
         lines.add("biome_1\t" + encodeBiome(build.biomes(), 0));
         lines.add("biome_2\t" + encodeBiome(build.biomes(), 1));
         lines.add("biome_3\t" + encodeBiome(build.biomes(), 2));
-        writeAtomic(path, lines);
+        return lines;
     }
 
     private static Map<String, String> readFields(Path path, String magic, List<String> keys) throws IOException {
         List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
-        if (lines.size() != keys.size() + 1 || !lines.get(0).equals(magic)) throw new IllegalArgumentException("invalid prestige perk contract");
+        PrestigeContracts.validateControlHeader(path, lines, magic, keys.size());
         Map<String, String> fields = new LinkedHashMap<>();
         for (int index = 0; index < keys.size(); index++) {
             String[] row = lines.get(index + 1).split("\\t", -1);
@@ -370,10 +389,6 @@ public final class PrestigePerks {
     private static String encodeBiome(List<String> biomes, int index) { return index < biomes.size() ? biomes.get(index) : "-"; }
 
     private static void writeAtomic(Path path, List<String> lines) throws IOException {
-        Files.createDirectories(path.getParent());
-        Path partial = path.resolveSibling(path.getFileName() + ".partial");
-        Files.writeString(partial, String.join("\n", lines) + "\n", StandardCharsets.UTF_8);
-        try { Files.move(partial, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING); }
-        catch (AtomicMoveNotSupportedException error) { throw new IOException("perk state filesystem lacks atomic moves", error); }
+        DurableControlFile.replace(path, PrestigeContracts.contractBytes(lines));
     }
 }

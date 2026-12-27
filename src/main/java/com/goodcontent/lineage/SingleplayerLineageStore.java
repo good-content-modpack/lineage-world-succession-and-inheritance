@@ -1,13 +1,16 @@
 package com.goodcontent.lineage;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 
 /** Durable profile-level lineage storage bound to one independently-created single-player save. */
 final class SingleplayerLineageStore {
     private static final String BINDING_FILE = "singleplayer-lineage-v1.tsv";
+    static final String PREPARATION_FILE = "singleplayer-lineage-prepare-v1.tsv";
 
     record Context(Path stateRoot, PrestigeContracts.Lineage lineage) {}
 
@@ -24,23 +27,82 @@ final class SingleplayerLineageStore {
         Path bindingRoot = worldData.resolve("lineage");
         ensureSafeDirectory(bindingRoot);
         Path bindingPath = bindingRoot.resolve(BINDING_FILE);
-        if (Files.exists(bindingPath, LinkOption.NOFOLLOW_LINKS)) {
-            requireRegularFile(bindingPath, "single-player lineage binding");
-            return loadBound(normalizedGlobal, PrestigeContracts.readSingleplayerBinding(bindingPath));
+        Path preparation = bindingRoot.resolve(PREPARATION_FILE);
+        if (PrestigeContracts.regularFileOrAbsent(bindingPath)) {
+            var binding = PrestigeContracts.readSingleplayerBinding(bindingPath);
+            if (PrestigeContracts.regularFileOrAbsent(preparation)) {
+                var prepared = readPreparation(preparation);
+                if (!prepared.equals(binding)) throw new IOException("Single-player lineage preparation conflicts with final binding");
+                PrestigeContracts.confirmSingleplayerBinding(bindingPath, binding);
+            }
+            return loadBound(normalizedGlobal, binding);
         }
 
-        String lineageId = PrestigeContracts.newLineageId();
-        PrestigeContracts.Lineage lineage = new PrestigeContracts.Lineage(lineageId, 0, 0);
-        Path stateRoot = lineageStateRoot(normalizedGlobal, lineageId);
+        // Make the save-local ownership decision durable BEFORE allocating global lineage state.
+        forceDirectory(worldData);
+        forceDirectory(normalizedWorld);
+        PrestigeContracts.SingleplayerBinding binding;
+        if (PrestigeContracts.regularFileOrAbsent(preparation)) {
+            binding = readPreparation(preparation);
+        } else {
+            binding = legacyPreparation(normalizedGlobal, bindingRoot);
+            if (binding == null) binding = new PrestigeContracts.SingleplayerBinding(PrestigeContracts.newLineageId(), 0);
+            PrestigeContracts.writeSingleplayerBinding(preparation, binding);
+        }
+        Path stateRoot = lineageStateRoot(normalizedGlobal, binding.lineageId());
         ensureSafeDirectory(stateRoot);
         Path lineagePath = stateRoot.resolve("lineage-v5.tsv");
-        if (Files.exists(lineagePath, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("new single-player lineage state already exists");
+        var initial = new PrestigeContracts.Lineage(binding.lineageId(), 0, 0);
+        if (!PrestigeContracts.regularFileOrAbsent(lineagePath)) {
+            try (var entries = Files.list(stateRoot)) {
+                if (entries.anyMatch(entry -> !isInitialLineageTemporary(entry))) {
+                    throw new IOException("Prepared lineage directory contains unbound data; leaving all files intact");
+                }
+            }
+            PrestigeContracts.writeInitialSingleplayerLineage(lineagePath, initial);
         }
-        PrestigeContracts.writeLineage(lineagePath, lineage);
-        PrestigeContracts.writeSingleplayerBinding(bindingPath,
-                new PrestigeContracts.SingleplayerBinding(lineageId, lineage.generation()));
-        return new Context(stateRoot, lineage);
+        var context = loadBound(normalizedGlobal, binding);
+        PrestigeContracts.confirmSingleplayerLineage(lineagePath, context.lineage());
+        forceDirectory(stateRoot.getParent());
+        forceDirectory(stateRoot.getParent().getParent());
+        forceDirectory(normalizedGlobal);
+        PrestigeContracts.writeSingleplayerBinding(bindingPath, binding);
+        return context;
+    }
+
+    private static PrestigeContracts.SingleplayerBinding readPreparation(Path path) throws IOException {
+        var binding = PrestigeContracts.readSingleplayerBinding(path);
+        if (binding.generation() != 0) throw new IOException("Single-player lineage creation must start at generation zero");
+        PrestigeContracts.confirmSingleplayerBinding(path, binding);
+        return binding;
+    }
+
+    private static PrestigeContracts.SingleplayerBinding legacyPreparation(Path global, Path bindingRoot) throws IOException {
+        Path fixedPartial = bindingRoot.resolve(BINDING_FILE + ".partial");
+        // Previous releases wrote this exact partial only after installing the lineage state.
+        // Never guess from arbitrary or multiple temp files, or erase one on uncertain ownership.
+        try (var entries = Files.list(bindingRoot)) {
+            if (entries.anyMatch(path -> {
+                String name = path.getFileName().toString();
+                return name.endsWith(".partial") && (name.startsWith(".singleplayer-lineage-") || name.startsWith("." + BINDING_FILE + "."))
+                        && !name.startsWith("." + PREPARATION_FILE + ".");
+            })) throw new IOException("Ambiguous interrupted single-player binding; preserve it for explicit recovery");
+        }
+        if (!PrestigeContracts.regularFileOrAbsent(fixedPartial)) return null;
+        var binding = PrestigeContracts.readSingleplayerBinding(fixedPartial);
+        if (binding.generation() != 0) throw new IOException("Legacy single-player partial is not a generation-zero preparation");
+        loadBound(global, binding);
+        return binding;
+    }
+
+    private static boolean isInitialLineageTemporary(Path entry) {
+        String name = entry.getFileName().toString();
+        return name.startsWith(".lineage-v5.tsv.") && name.endsWith(".partial") && Files.isRegularFile(entry, LinkOption.NOFOLLOW_LINKS);
+    }
+
+    private static void forceDirectory(Path path) throws IOException {
+        try (FileChannel directory = FileChannel.open(path, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) { directory.force(true); }
+        catch (UnsupportedOperationException error) { throw new IOException("Cannot force single-player lineage directory: " + path, error); }
     }
 
     private static Context loadBound(Path globalStateRoot, PrestigeContracts.SingleplayerBinding binding)

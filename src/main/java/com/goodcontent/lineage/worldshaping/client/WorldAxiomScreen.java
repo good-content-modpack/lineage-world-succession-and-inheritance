@@ -281,7 +281,7 @@ public final class WorldAxiomScreen extends Screen {
         g.drawString(font, "FREE", cx - font.width("FREE") / 2, cy + 4, MUTED, false);
         // No node-to-node edges: these are six independent mineral families, not a prerequisite tree.
         for (int b = 0; b < 6; b++) {
-            var tip = layout.nodes().get(b * 4 + 3).bounds();
+            var tip = AxiomLayout.branchTip(layout, b);
             int tx = tip.x() + 12, ty = tip.y() + 12;
             double a = Math.atan2(ty - cy, tx - cx);
             int ex = tx + (int) (Math.cos(a) * 19), ey = ty + (int) (Math.sin(a) * 19);

@@ -39,15 +39,21 @@ public final class WorldAxiomService {
         if (!server.isDedicatedServer()) return Optional.empty();
         return ACTIVE.computeIfAbsent(server, WorldAxiomService::loadActive);
     }
+    record StartupFiles(boolean snapshot, boolean projection, boolean successor) {}
+    static StartupFiles checkedStartupFiles(Path snapshot, Path projection, Path successor) throws IOException {
+        return new StartupFiles(PrestigeContracts.regularFileOrAbsent(snapshot), PrestigeContracts.regularFileOrAbsent(projection),
+                PrestigeContracts.regularFileOrAbsent(successor));
+    }
     private static Optional<AxiomContracts.Build> loadActive(MinecraftServer server) {
         Path path = server.getWorldPath(LevelResource.ROOT).resolve(SNAPSHOT);
         try {
             Path projection = server.getServerDirectory().toPath().resolve("kubejs/config/world_axioms_runtime.json");
-            if (!Files.exists(path)) {
-                if (Files.exists(control(server, "successor-request-v5.tsv")))
-                    throw new IllegalStateException("Successor is missing its immutable world-law snapshot");
-                if (Files.exists(projection)) {
-                    if (!Files.isRegularFile(projection) || Files.size(projection) > AxiomContracts.MAX_BYTES)
+            Path successor = control(server, "successor-request-v5.tsv");
+            StartupFiles present = checkedStartupFiles(path, projection, successor);
+            if (!present.snapshot()) {
+                if (present.successor()) throw new IllegalStateException("Successor is missing its immutable world-law snapshot");
+                if (present.projection()) {
+                    if (Files.size(projection) > AxiomContracts.MAX_BYTES)
                         throw new IllegalStateException("Unsafe startup world-law projection");
                     AxiomContracts.validateProjection(Files.readString(projection), null, PrestigeService.lineage(server).lineageId());
                 }
@@ -58,15 +64,14 @@ public final class WorldAxiomService {
             if (!build.sourceWorld().equals(PrestigeService.worldName(server))) throw new IllegalStateException("World-law world binding mismatch");
             PrestigeContracts.Lineage lineage = PrestigeService.lineage(server);
             if (!lineage.lineageId().equals(build.lineage())) throw new IllegalStateException("World-law lineage mismatch");
-            Path successor = control(server, "successor-request-v5.tsv");
-            if (Files.exists(successor)) {
+            if (present.successor()) {
                 PrestigeContracts.Successor request = PrestigeContracts.readSuccessor(successor);
                 if (!request.transactionId().equals(build.transaction()) || request.baseGeneration() != build.baseGeneration()
                     || request.targetGeneration() != build.targetGeneration() || request.successorSeed() != server.overworld().getSeed()
                     || lineage.generation() != build.baseGeneration()
                     || !AxiomContracts.digest(AxiomContracts.read(control(server, RESET))).equals(AxiomContracts.digest(build))) throw new IllegalStateException("World-law successor binding mismatch");
             } else if (lineage.generation() != build.targetGeneration()) throw new IllegalStateException("World-law active generation mismatch");
-            if (!Files.isRegularFile(projection) || Files.size(projection) > AxiomContracts.MAX_BYTES) throw new IllegalStateException("Missing startup world-law projection");
+            if (!present.projection() || Files.size(projection) > AxiomContracts.MAX_BYTES) throw new IllegalStateException("Missing or oversized startup world-law projection");
             AxiomContracts.validateProjection(Files.readString(projection), build, lineage.lineageId());
             return Optional.of(build);
         } catch (Exception error) { throw new IllegalStateException("World-law startup rejected: " + error.getMessage(), error); }
@@ -98,20 +103,32 @@ public final class WorldAxiomService {
     public static AxiomContracts.Build draft(MinecraftServer server) throws IOException {
         PrestigeContracts.Lineage lineage = PrestigeService.lineage(server);
         Path path = control(server, DRAFT);
-        AxiomContracts.Build value = Files.exists(path) ? AxiomContracts.read(path) : AxiomContracts.empty(lineage.lineageId(), lineage.generation(), PrestigeService.worldName(server));
+        AxiomContracts.Build value = PrestigeContracts.regularFileOrAbsent(path) ? AxiomContracts.read(path)
+                : AxiomContracts.empty(lineage.lineageId(), lineage.generation(), PrestigeService.worldName(server));
         AxiomContracts.identity(value, lineage.lineageId(), lineage.generation(), PrestigeService.worldName(server));
         if (!value.phase().equals("draft")) throw new IllegalStateException("World-law draft phase mismatch");
         return value;
     }
-    public static boolean locked(MinecraftServer server) {
-        return Files.exists(control(server, "staged-request-v5.tsv")) || Files.exists(control(server, "reset-request-v5.tsv")) || Files.exists(control(server, "successor-request-v5.tsv"));
+    public static boolean locked(MinecraftServer server) throws IOException {
+        Path control = PrestigeService.control(server);
+        return PrestigeService.committedMarkerPresent(control) || PrestigeContracts.regularFileOrAbsent(control.resolve("staged-request-v5.tsv"));
+    }
+    @FunctionalInterface interface DraftSource { AxiomContracts.Build load() throws IOException; }
+    static AxiomContracts.Build controlView(Path control, DraftSource draft) throws IOException {
+        if (PrestigeService.committedMarkerPresent(control)) return readPhase(control.resolve(RESET), "committed");
+        if (PrestigeContracts.regularFileOrAbsent(control.resolve("staged-request-v5.tsv"))) return readPhase(control.resolve(STAGED), "staged");
+        return draft.load();
+    }
+    private static AxiomContracts.Build readPhase(Path path, String phase) throws IOException {
+        if (!PrestigeContracts.regularFileOrAbsent(path)) throw new IOException("Missing authoritative world-law control: " + path.getFileName());
+        var build = AxiomContracts.read(path);
+        if (!build.phase().equals(phase)) throw new IOException("Incorrect phase of " + path.getFileName());
+        return build;
     }
     public static AxiomView view(ServerPlayer player, String error) throws IOException {
         MinecraftServer server = player.server;
         if (!server.isDedicatedServer()) throw new IllegalStateException("World Axioms require a supervised dedicated server");
-        AxiomContracts.Build value = draft(server);
-        if (Files.exists(control(server, "staged-request-v5.tsv"))) value = AxiomContracts.read(control(server, STAGED));
-        if (Files.exists(control(server, "reset-request-v5.tsv"))) value = AxiomContracts.read(control(server, RESET));
+        AxiomContracts.Build value = controlView(PrestigeService.control(server), () -> draft(server));
         Optional<AxiomContracts.Build> active = active(server);
         String summary = "Active laws: " + active.map(build -> String.join(", ", new TreeSet<>(build.selected()))).orElse("none")
             + "\n" + ExplorationEffects.forecast(server);
@@ -193,22 +210,33 @@ public final class WorldAxiomService {
         AxiomContracts.write(control(server, STAGED), staged);
     }
     public static void cancel(MinecraftServer server) throws IOException {
-        if (Files.exists(control(server, "reset-request-v5.tsv"))) throw new IllegalStateException("Committed world-law state cannot be discarded");
-        Files.deleteIfExists(control(server, STAGED));
+        PrestigeService.requireUncommitted(PrestigeService.control(server));
+        Path path = control(server, STAGED);
+        if (PrestigeContracts.regularFileOrAbsent(path)) Files.deleteIfExists(path);
     }
     public static void discardDraft(MinecraftServer server) throws IOException {
         cancel(server); Files.deleteIfExists(control(server, DRAFT));
     }
     public static void commit(MinecraftServer server, String transaction) throws IOException {
+        AxiomContracts.write(control(server, RESET), prepareCommit(server, transaction));
+    }
+    public static AxiomContracts.Build prepareCommit(MinecraftServer server, String transaction) throws IOException {
         AxiomContracts.Build value = AxiomContracts.read(control(server, STAGED));
         PrestigeContracts.Lineage lineage = PrestigeService.lineage(server);
         AxiomContracts.identity(value, lineage.lineageId(), lineage.generation(), PrestigeService.worldName(server));
         if (!value.phase().equals("staged")) throw new IllegalStateException("World-law staged snapshot is invalid");
         value.selected().forEach(WorldAxiomService::requireAvailable);
         for (String id : value.selected()) if (AxiomCatalog.inheritance().contains(id)) InheritanceAdapters.validate(server, id, parsePayload(value.payloads().getOrDefault(id, "{}")));
-        AxiomContracts.write(control(server, RESET), value.phase("committed", transaction));
+        return value.phase("committed", transaction);
     }
     public static void applyWorld(MinecraftServer server, BlockPos anchor) throws IOException {
+        applyWorld(server, anchor, false);
+    }
+    /** Used only by the coordinator after its fresh, uninhabited successor checks. */
+    public static void initializeSuccessorWorld(MinecraftServer server, BlockPos anchor) throws IOException {
+        applyWorld(server, anchor, true);
+    }
+    private static void applyWorld(MinecraftServer server, BlockPos anchor, boolean newSuccessor) throws IOException {
         if (active(server).isEmpty()) return;
         AxiomContracts.Build build = active(server).orElseThrow();
         AxiomJournal journal = AxiomJournal.open(server);
@@ -216,7 +244,7 @@ public final class WorldAxiomService {
         // separate SavedData files cannot be committed atomically with this JSON journal.
         journal.prepare("world", "", server.overworld().dimension().location().toString(), anchor);
         try {
-            WorldPolicies.apply(server.overworld(), anchor, build.transaction());
+            WorldPolicies.apply(server.overworld(), anchor, build.transaction(), newSuccessor);
             if (!server.saveEverything(false, true, true)) throw new IllegalStateException("World-law native save did not complete");
             journal.complete("world");
         } catch (RuntimeException error) {

@@ -1,5 +1,6 @@
 package com.goodcontent.lineage.worldshaping.inheritance;
 
+import com.goodcontent.lineage.mixin.AxiomCattleSexAccess;
 import mokiyoki.enhancedanimals.config.GeneticAnimalsConfig;
 import mokiyoki.enhancedanimals.entity.EnhancedCow;
 import mokiyoki.enhancedanimals.util.Genes;
@@ -48,11 +49,15 @@ final class CattleInheritance {
         require(genes.isValid() && genes.isComplete(), "Native cattle genome invalid");
     }
 
-    static EnhancedCow restore(ServerLevel level, CompoundTag data) {
-        validate(data);
+    static net.minecraft.world.entity.EntityType<?> type() {
         var type = ForgeRegistries.ENTITY_TYPES.getValue(COW);
         require(type != null, "Pinned cattle entity unavailable");
-        Entity entity = type.create(level);
+        return type;
+    }
+
+    static EnhancedCow restore(ServerLevel level, CompoundTag data) {
+        validate(data);
+        Entity entity = type().create(level);
         require(entity != null && entity.getClass() == EnhancedCow.class, "Pinned cattle entity mismatch");
         EnhancedCow cow = (EnhancedCow) entity;
         Genes genes = new Genes(data.getIntArray("sexlinked"), data.getIntArray("autosomal"));
@@ -74,10 +79,12 @@ final class CattleInheritance {
     }
 
     static boolean matches(Entity entity, CompoundTag data) {
-        if (entity == null || entity.getClass() != EnhancedCow.class) return false;
+        if (entity == null || entity.getClass() != EnhancedCow.class || !entity.isAlive() || entity.getType() != type()) return false;
         EnhancedCow cow = (EnhancedCow) entity;
-        return cow.getOrSetIsFemale() == data.getBoolean("female")
-            && Arrays.equals(cow.getGenes().getSexlinkedGenes(), data.getIntArray("sexlinked"))
-            && Arrays.equals(cow.getGenes().getAutosomalGenes(), data.getIntArray("autosomal"));
+        Genes genes = cow.getGenes();
+        return genes != null && !cow.isBaby()
+            && Arrays.equals(genes.getSexlinkedGenes(), data.getIntArray("sexlinked"))
+            && Arrays.equals(genes.getAutosomalGenes(), data.getIntArray("autosomal"))
+            && cow.getEntityData().get(AxiomCattleSexAccess.worldAxioms$sex()) == (data.getBoolean("female") ? 1 : 2);
     }
 }

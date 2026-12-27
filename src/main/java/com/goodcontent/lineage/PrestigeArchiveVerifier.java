@@ -2,6 +2,9 @@ package com.goodcontent.lineage;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetDecoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -26,9 +29,11 @@ public final class PrestigeArchiveVerifier {
     private static final Pattern ID = Pattern.compile("[a-z0-9][a-z0-9_-]{0,63}");
     private static final Pattern SHA256 = Pattern.compile("[0-9a-f]{64}");
     private static final long MAX_MANIFEST_BYTES = 64L * 1024L * 1024L;
+    // A path is base64-encoded on one line. This is well above the host's file path limit.
+    static final int MAX_MANIFEST_LINE_BYTES = 256 * 1024;
 
     private record FileRow(String path, long size, String sha256) {}
-    private record Manifest(String lineage, String transaction, List<FileRow> files, byte[] raw) {}
+    private record Manifest(String lineage, String transaction, List<FileRow> files) {}
 
     private PrestigeArchiveVerifier() {}
 
@@ -55,16 +60,24 @@ public final class PrestigeArchiveVerifier {
     static void generateManifest(Path worldRaw, Path outputRaw, String lineage, String transaction) throws Exception {
         validateId("lineage", lineage);
         validateId("transaction", transaction);
-        Path world = worldRaw.toAbsolutePath().normalize();
+        Path worldPath = worldRaw.toAbsolutePath().normalize();
         Path output = outputRaw.toAbsolutePath().normalize();
-        if (!Files.isDirectory(world, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(world)) {
-            throw new IllegalArgumentException("world is not a directory: " + world);
+        if (!Files.isDirectory(worldPath, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(worldPath)) {
+            throw new IllegalArgumentException("world is not a directory: " + worldPath);
         }
-        requireRegular(world.resolve("level.dat"), "world level.dat");
         Path parent = output.getParent();
         if (parent == null || !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS) || Files.isSymbolicLink(parent)) {
             throw new IllegalArgumentException("manifest output parent is not a directory: " + parent);
         }
+        // An ancestor (not just the final component) may be a symlink. Check the actual
+        // directories and then use those paths for both the source walk and the output move.
+        Path world = worldPath.toRealPath();
+        parent = parent.toRealPath();
+        if (parent.startsWith(world)) {
+            throw new IllegalArgumentException("manifest output must be outside the source world: " + output);
+        }
+        output = parent.resolve(output.getFileName());
+        requireRegular(world.resolve("level.dat"), "world level.dat");
         if (Files.isSymbolicLink(output)) {
             throw new IllegalArgumentException("manifest output must not be a symbolic link: " + output);
         }
@@ -93,8 +106,12 @@ public final class PrestigeArchiveVerifier {
             String relative = relativePath(world, file);
             String encoded = Base64.getUrlEncoder().withoutPadding()
                     .encodeToString(relative.getBytes(StandardCharsets.UTF_8));
-            manifest.append("file\t").append(encoded).append('\t').append(Files.size(file)).append('\t')
-                    .append(sha256(file)).append('\n');
+            long size = Files.size(file);
+            manifest.append("file\t").append(encoded).append('\t').append(size).append('\t')
+                    .append(sha256(Files.newInputStream(file), size, relative)).append('\n');
+            if (manifest.length() > MAX_MANIFEST_BYTES) {
+                throw new IllegalArgumentException("archive manifest exceeds size limit");
+            }
         }
         byte[] raw = manifest.toString().getBytes(StandardCharsets.UTF_8);
         parseManifest(raw);
@@ -129,8 +146,7 @@ public final class PrestigeArchiveVerifier {
         if (externalRaw != null) {
             Path path = externalRaw.toAbsolutePath().normalize();
             requireRegular(path, "external manifest");
-            if (Files.size(path) > MAX_MANIFEST_BYTES) throw new IllegalArgumentException("external manifest is oversized");
-            external = Files.readAllBytes(path);
+            external = readBounded(Files.newInputStream(path), MAX_MANIFEST_BYTES);
         }
 
         Manifest manifest;
@@ -152,7 +168,8 @@ public final class PrestigeArchiveVerifier {
             if (manifestEntry.getSize() < 0 || manifestEntry.getSize() > MAX_MANIFEST_BYTES) {
                 throw new IllegalArgumentException("archive manifest is oversized");
             }
-            byte[] embedded = readBounded(zip.getInputStream(manifestEntry), MAX_MANIFEST_BYTES);
+            byte[] embedded = readBounded(zip.getInputStream(manifestEntry), manifestEntry.getSize());
+            if (embedded.length != manifestEntry.getSize()) throw new IOException("ZIP size mismatch for archive manifest");
             if (external != null && !MessageDigest.isEqual(embedded, external)) {
                 throw new IllegalArgumentException("archive manifest differs from staged source manifest");
             }
@@ -169,12 +186,14 @@ public final class PrestigeArchiveVerifier {
                 if (entry == null || entry.getSize() != file.size()) {
                     throw new IllegalArgumentException("ZIP size mismatch for " + file.path());
                 }
-                String digest = sha256(zip.getInputStream(entry));
+                String digest = sha256(zip.getInputStream(entry), file.size(), file.path());
                 if (!digest.equals(file.sha256())) throw new IllegalArgumentException("SHA-256 mismatch for " + file.path());
             }
         }
+        long size = Files.size(archive);
         System.out.println("ok - prestige archive v1 verified files=" + manifest.files().size()
-                + " sha256=" + sha256(archive) + " lineage=" + expectedLineage + " transaction=" + expectedTransaction);
+                + " sha256=" + sha256(Files.newInputStream(archive), size, archive.toString())
+                + " lineage=" + expectedLineage + " transaction=" + expectedTransaction);
     }
 
     static void validateManifest(byte[] raw) {
@@ -182,30 +201,26 @@ public final class PrestigeArchiveVerifier {
     }
 
     private static Manifest parseManifest(byte[] raw) {
-        String text = new String(raw, StandardCharsets.UTF_8);
-        if (!java.util.Arrays.equals(text.getBytes(StandardCharsets.UTF_8), raw)) {
-            throw new IllegalArgumentException("archive manifest is not valid UTF-8");
-        }
-        String[] lines = text.split("\\n", -1);
-        if (lines.length < 6 || !lines[lines.length - 1].isEmpty()) throw new IllegalArgumentException("archive manifest is truncated");
-        if (!lines[0].equals(MANIFEST_MAGIC)) throw new IllegalArgumentException("unsupported archive manifest version");
-        String lineage = field(lines[1], "lineage");
-        String transaction = field(lines[2], "transaction");
+        if (raw.length > MAX_MANIFEST_BYTES) throw new IllegalArgumentException("archive manifest exceeds size limit");
+        var lines = new ManifestLines(raw);
+        if (!lines.next().equals(MANIFEST_MAGIC)) throw new IllegalArgumentException("unsupported archive manifest version");
+        String lineage = field(lines.next(), "lineage");
+        String transaction = field(lines.next(), "transaction");
         validateId("lineage", lineage);
         validateId("transaction", transaction);
         int count;
-        try { count = Integer.parseInt(field(lines[3], "file_count")); }
+        try { count = Integer.parseInt(field(lines.next(), "file_count")); }
         catch (NumberFormatException error) { throw new IllegalArgumentException("manifest file_count is invalid", error); }
-        if (count < 1 || lines.length != count + 5) throw new IllegalArgumentException("manifest file_count does not match rows");
-        List<FileRow> files = new ArrayList<>(count);
-        Set<String> seen = new HashSet<>();
+        if (count < 1) throw new IllegalArgumentException("manifest file_count does not match rows");
+        List<FileRow> files = new ArrayList<>();
         String previous = null;
         for (int index = 0; index < count; index++) {
-            String[] parts = lines[index + 4].split("\\t", -1);
+            if (!lines.hasNext()) throw new IllegalArgumentException("manifest file_count does not match rows");
+            String[] parts = lines.next().split("\\t", 5);
             if (parts.length != 4 || !parts[0].equals("file")) throw new IllegalArgumentException("invalid manifest file row");
             String path = decodePath(parts[1]);
-            if (!seen.add(path)) throw new IllegalArgumentException("duplicate manifest path: " + path);
-            if (previous != null && previous.compareTo(path) >= 0) throw new IllegalArgumentException("manifest paths are not sorted");
+            if (path.equals(previous)) throw new IllegalArgumentException("duplicate manifest path: " + path);
+            if (previous != null && previous.compareTo(path) > 0) throw new IllegalArgumentException("manifest paths are not sorted");
             previous = path;
             long size;
             try { size = Long.parseLong(parts[2]); }
@@ -213,10 +228,37 @@ public final class PrestigeArchiveVerifier {
             if (size < 0 || !SHA256.matcher(parts[3]).matches()) throw new IllegalArgumentException("invalid manifest metadata for " + path);
             files.add(new FileRow(path, size, parts[3]));
         }
+        if (lines.hasNext()) throw new IllegalArgumentException("manifest file_count does not match rows");
         if (files.stream().noneMatch(file -> file.path().equals("level.dat"))) {
             throw new IllegalArgumentException("archive manifest lacks level.dat");
         }
-        return new Manifest(lineage, transaction, List.copyOf(files), raw);
+        return new Manifest(lineage, transaction, List.copyOf(files));
+    }
+
+    private static final class ManifestLines {
+        private final byte[] raw;
+        private final CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder();
+        private int offset;
+
+        ManifestLines(byte[] raw) { this.raw = raw; }
+        boolean hasNext() { return offset < raw.length; }
+
+        String next() {
+            int start = offset;
+            while (offset < raw.length && raw[offset] != '\n') {
+                if (offset - start == MAX_MANIFEST_LINE_BYTES) {
+                    throw new IllegalArgumentException("archive manifest line exceeds size limit");
+                }
+                offset++;
+            }
+            if (!hasNext()) throw new IllegalArgumentException("archive manifest is truncated");
+            int length = offset++ - start;
+            try {
+                return decoder.decode(ByteBuffer.wrap(raw, start, length)).toString();
+            } catch (CharacterCodingException error) {
+                throw new IllegalArgumentException("archive manifest is not valid UTF-8", error);
+            }
+        }
     }
 
     private static String decodePath(String encoded) {
@@ -275,16 +317,18 @@ public final class PrestigeArchiveVerifier {
         }
     }
 
-    private static String sha256(Path path) throws Exception {
-        try (InputStream input = Files.newInputStream(path)) { return sha256(input); }
-    }
-
-    private static String sha256(InputStream input) throws Exception {
+    static String sha256(InputStream input, long expectedSize, String label) throws Exception {
         try (input) {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");
             byte[] buffer = new byte[65536];
-            int read;
-            while ((read = input.read(buffer)) >= 0) if (read > 0) digest.update(buffer, 0, read);
+            long remaining = expectedSize;
+            while (remaining > 0) {
+                int read = input.read(buffer, 0, (int) Math.min(buffer.length, remaining));
+                if (read < 0) break;
+                digest.update(buffer, 0, read);
+                remaining -= read;
+            }
+            if (remaining != 0 || input.read() != -1) throw new IOException("stream size mismatch for " + label);
             return HexFormat.of().formatHex(digest.digest());
         }
     }

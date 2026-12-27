@@ -46,7 +46,7 @@ public final class PrestigeCoordinator {
 
     private PrestigeCoordinator() {}
 
-    public static void scheduleStop() { stopCountdown = 20; }
+    public static void scheduleStop() { if (stopCountdown < 0) stopCountdown = 20; }
 
     @SubscribeEvent public static void onLogin(PlayerEvent.PlayerLoggedInEvent event) {
         if (event.getEntity() instanceof ServerPlayer player
@@ -164,9 +164,7 @@ public final class PrestigeCoordinator {
                 .then(Commands.literal("recovery").requires(source -> source.hasPermission(4))
                         .then(Commands.literal("cancel-staged").executes(context -> {
                             try {
-                                Files.deleteIfExists(PrestigeService.control(context.getSource().getServer()).resolve("staged-request-v5.tsv"));
-                                PrestigePerks.cancel(context.getSource().getServer());
-                                com.goodcontent.lineage.worldshaping.WorldAxiomService.cancel(context.getSource().getServer());
+                                PrestigeService.cancel(context.getSource().getServer());
                                 context.getSource().sendSuccess(() -> Component.literal("Cancelled staged prestige request"), true);
                                 return 1;
                             } catch (Exception error) {
@@ -265,8 +263,14 @@ public final class PrestigeCoordinator {
     }
 
     private static boolean freshDirectory(Path path) throws java.io.IOException {
-        if (!Files.exists(path)) return true;
-        if (!Files.isDirectory(path)) return false;
+        java.nio.file.attribute.BasicFileAttributes attributes;
+        try {
+            attributes = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes.class,
+                    java.nio.file.LinkOption.NOFOLLOW_LINKS);
+        } catch (java.nio.file.NoSuchFileException missing) {
+            return true;
+        }
+        if (!attributes.isDirectory()) return false;
         try (var entries = Files.list(path)) { return entries.findAny().isEmpty(); }
     }
 
@@ -316,6 +320,7 @@ public final class PrestigeCoordinator {
     private static void tickLandingSearch(MinecraftServer server) {
         LandingSearchJob active = landingSearch;
         if (active == null || active.server != server) return;
+        boolean publicationStarted = false;
         try {
             if (!active.requestStillPresent()) {
                 cancelLandingSearch();
@@ -325,13 +330,30 @@ public final class PrestigeCoordinator {
             }
             LandingSearchJob.TickResult result = active.tick();
             if (result.waiting()) return;
+            // The periodic check is just for budgeted work. It is never authority to
+            // mutate a world or emit a receipt for a completed or exhausted search.
+            if (!successorRequestMatches(active.requestPath, active.successor)) {
+                cancelLandingSearch();
+                outcome("prestige.landing_search", "cancelled", "terminal_request_changed");
+                return;
+            }
+            if (PrestigeContracts.regularFileOrAbsent(successorHealthPath(server))) {
+                cancelLandingSearch();
+                outcome("prestige.landing_search", "cancelled", "health_already_published");
+                return;
+            }
             landingSearch = null;
+            publicationStarted = true;
             publishSuccessorHealth(server, active.level, active.successor, active.perks, result.landing());
         } catch (Exception error) {
             cancelLandingSearch();
             PrestigeMod.LOGGER.error("Prestige successor health operation failed", error);
-            try { com.goodcontent.lineage.worldshaping.WorldAxiomService.writeHealth(server, false, error.getMessage()); }
-            catch (Exception healthError) { PrestigeMod.LOGGER.error("Could not publish world-law failure", healthError); }
+            try {
+                if (publicationStarted && successorRequestMatches(active.requestPath, active.successor)
+                        && !PrestigeContracts.regularFileOrAbsent(successorHealthPath(server))) {
+                    com.goodcontent.lineage.worldshaping.WorldAxiomService.writeHealth(server, false, error.getMessage());
+                }
+            } catch (Exception healthError) { PrestigeMod.LOGGER.error("Could not publish world-law failure", healthError); }
             server.sendSystemMessage(Component.literal("Prestige successor health failed: " + error.getMessage()));
         }
     }
@@ -370,7 +392,8 @@ public final class PrestigeCoordinator {
     private static void publishSuccessorHealth(MinecraftServer server, ServerLevel level,
                                                PrestigeContracts.Successor successor, PrestigePerks.Build perks,
                                                LandingResult landing) throws java.io.IOException {
-        boolean unpublished = isUnpublishedCandidate(
+        Path marker = successorCandidateInhabitedMarker(server.getWorldPath(LevelResource.ROOT));
+        boolean unpublished = noHabitationMarker(marker) && isUnpublishedCandidate(
                 freshDirectory(server.getWorldPath(LevelResource.PLAYER_DATA_DIR)),
                 freshDirectory(server.getWorldPath(LevelResource.PLAYER_ADVANCEMENTS_DIR)),
                 freshDirectory(server.getWorldPath(LevelResource.PLAYER_STATS_DIR)), server.getPlayerCount());
@@ -392,21 +415,55 @@ public final class PrestigeCoordinator {
         // Empty first generation requests use the safe temperate search set, but
         // retain the legacy contract's '-' resolved preference marker.
         String resolvedBiome = foundExact && !successor.biomes().isEmpty() ? confirmed.resolvedBiome() : "-";
-        if (fresh) com.goodcontent.lineage.worldshaping.WorldAxiomService.applyWorld(server, spawn);
-        com.goodcontent.lineage.worldshaping.WorldAxiomService.writeHealth(server, fresh,
-                fresh ? "Native arrival and world policies saved" : "No fresh exact-biome safe landing");
-        PrestigeContracts.writeHealth(PrestigeService.control(server).resolve("health-result-v5.tsv"), successor,
-                level.getSeed(), resolvedBiome, actualBiome, PrestigeService.worldName(server), fresh, foundExact);
-        PrestigePerks.writeHealth(server, successor, perks, resolvedBiome, spawn);
+        Path primary = successorHealthPath(server);
+        publishHealthReceipts(primary, () -> {
+            if (fresh) com.goodcontent.lineage.worldshaping.WorldAxiomService.initializeSuccessorWorld(server, spawn);
+            com.goodcontent.lineage.worldshaping.WorldAxiomService.writeHealth(server, fresh,
+                    fresh ? "Native arrival and world policies saved" : "No fresh exact-biome safe landing");
+            PrestigePerks.writeHealth(server, successor, perks, resolvedBiome, spawn);
+        }, () -> {
+            if (!successorRequestMatches(PrestigeService.control(server).resolve("successor-request-v5.tsv"), successor)) {
+                throw new java.io.IOException("Successor request changed while preparing health receipts");
+            }
+            PrestigeContracts.writeHealth(primary, successor, level.getSeed(), resolvedBiome,
+                    actualBiome, PrestigeService.worldName(server), fresh, foundExact);
+        });
         if (PlaytestDiagnostics.LOG.enabled("prestige")) com.goodcontent.lineage.diagnostics.FeatureTelemetry.health(
                 PlaytestDiagnostics.LOG, successor.transactionId(), fresh, foundExact);
         server.sendSystemMessage(Component.literal("Prestige successor health published for " + successor.transactionId()
                 + " biome=" + actualBiome));
     }
 
+    private static Path successorHealthPath(MinecraftServer server) {
+        return PrestigeService.control(server).resolve("health-result-v5.tsv");
+    }
+
+    @FunctionalInterface
+    interface HealthPublication { void publish() throws java.io.IOException; }
+
+    static void publishHealthReceipts(Path primary, HealthPublication details, HealthPublication signal) throws java.io.IOException {
+        if (PrestigeContracts.regularFileOrAbsent(primary)) throw new java.io.IOException("Successor health is already published");
+        details.publish();
+        // The supervisor owns attempt setup and retirement. Never replace a previous
+        // primary with newly written details, nor expose primary success before them.
+        if (PrestigeContracts.regularFileOrAbsent(primary)) throw new java.io.IOException("Successor health already exists");
+        signal.publish();
+    }
+
     static boolean isUnpublishedCandidate(boolean playerDataEmpty, boolean advancementsEmpty,
                                           boolean statsEmpty, int onlinePlayers) {
         return playerDataEmpty && advancementsEmpty && statsEmpty && onlinePlayers == 0;
+    }
+
+    static boolean successorRequestMatches(Path request, PrestigeContracts.Successor expected) throws java.io.IOException {
+        return request != null && PrestigeContracts.regularFileOrAbsent(request)
+                && expected.equals(PrestigeContracts.readSuccessor(request));
+    }
+
+    static boolean noHabitationMarker(Path marker) throws java.io.IOException {
+        // A recorded visit to this save disqualifies it even if control files have been
+        // advanced to a new attempt. Wrong file types or unavailable metadata fail closed.
+        return !PrestigeContracts.regularFileOrAbsent(marker);
     }
 
     static Path successorCandidateInhabitedMarker(Path worldRoot) {
@@ -428,6 +485,21 @@ public final class PrestigeCoordinator {
         } catch (Exception error) {
             PrestigeMod.LOGGER.error("Could not record successor candidate habitation", error);
         }
+    }
+
+    static BlockPos surfaceFeet(BlockPos column, int topBlockingY, int minBuildY, int maxBuildY) {
+        // ChunkAccess.getHeight returns the blocking block, not Heightmap's first available Y.
+        if (topBlockingY < minBuildY || (long) topBlockingY + 2 >= maxBuildY) return null;
+        return column.atY(topBlockingY + 1);
+    }
+
+    private static boolean safeSpawnFeet(ServerLevel level, BlockPos feet) {
+        if (!level.getWorldBorder().isWithinBounds(feet)) return false;
+        BlockPos floor = feet.below(), head = feet.above();
+        return level.getBlockState(floor).isFaceSturdy(level, floor, net.minecraft.core.Direction.UP)
+                && level.getFluidState(feet).isEmpty() && level.getFluidState(head).isEmpty()
+                && level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()
+                && level.getBlockState(head).getCollisionShape(level, head).isEmpty();
     }
 
     static boolean selectedBiomeMatchesFinalFeet(String selectedBiome, String actualBiome) {
@@ -487,10 +559,9 @@ public final class PrestigeCoordinator {
         }
 
         private boolean requestStillPresent() throws java.io.IOException {
-            if (requestPath == null) return true;
             if (--requestCheckCountdown > 0) return true;
             requestCheckCountdown = 20;
-            return Files.isRegularFile(requestPath) && successor.equals(PrestigeContracts.readSuccessor(requestPath));
+            return successorRequestMatches(requestPath, successor);
         }
 
         private TickResult tick() {
@@ -539,7 +610,8 @@ public final class PrestigeCoordinator {
                 if (chunk != null) {
                     int y = chunk.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
                             candidate.getX() & 15, candidate.getZ() & 15);
-                    BlockPos surface = new BlockPos(candidate.getX(), y, candidate.getZ());
+                    BlockPos surface = surfaceFeet(candidate, y, level.getMinBuildHeight(), level.getMaxBuildHeight());
+                    if (surface == null || !safeSpawnFeet(level, surface)) continue;
                     ResourceLocation requested = new ResourceLocation(surfaceProbe.preference());
                     boolean matches = level.getBiome(surface).unwrapKey()
                             .map(key -> key.location().equals(requested)).orElse(false);
