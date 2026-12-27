@@ -191,7 +191,9 @@ public final class AxiomContracts {
     public static Build read(Path path) throws IOException {
         if (!PrestigeContracts.regularFileOrAbsent(path)) throw new IOException("Missing world-law contract: " + path.getFileName());
         try (var bytes = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
-            return decode(bytes.readNBytes(MAX_BYTES + 1));
+            byte[] content = bytes.readNBytes(MAX_BYTES + 1);
+            if (content.length > MAX_BYTES) throw new IOException("Oversized world-law contract: " + path.getFileName());
+            return decode(content);
         }
     }
     public static void write(Path path, Build build) throws IOException { atomic(path, encode(build)); }
