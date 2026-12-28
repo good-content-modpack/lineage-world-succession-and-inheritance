@@ -143,6 +143,8 @@ dependencies {
     compileOnly(deobf("dev.engine-room.flywheel:flywheel-forge-api-${property("minecraft_version")}:${property("flywheel_version")}"))
     runtimeOnly(deobf("dev.engine-room.flywheel:flywheel-forge-${property("minecraft_version")}:${property("flywheel_version")}"))
     implementation(deobf("com.tterrag.registrate:Registrate:${property("registrate_version")}"))
+    // The Forge bootstrap embeds the API; javac needs the common classes directly.
+    compileOnly("io.github.llamalad7:mixinextras-common:0.5.4")
     implementation(deobf("io.github.llamalad7:mixinextras-forge:0.3.6"))
     runtimeOnly(deobf("curse.maven:blood-magic-224791:${property("bloodmagic_file_id")}"))
     runtimeOnly(deobf("curse.maven:patchouli-306770:${property("patchouli_file_id")}"))
