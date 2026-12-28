@@ -11,33 +11,51 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 public final class VisualHarnessScreenshot {
-    private static String pending;
-    private static int settleTicks;
+    private static final VisualCaptureQueue QUEUE = new VisualCaptureQueue();
     private static boolean installed;
 
     private VisualHarnessScreenshot() {}
 
     static void request(String name) {
-        System.out.println("WLM_VISUAL client received capture request: " + name);
+        if (!QUEUE.offer(name)) {
+            String message = VisualCaptureQueue.validName(name) ? "WLM_VISUAL capture refused (busy or duplicate): " + name
+                    : "WLM_VISUAL capture refused: invalid name";
+            System.err.println(message);
+            var player = Minecraft.getInstance().player;
+            if (player != null) player.sendSystemMessage(net.minecraft.network.chat.Component.literal(message));
+            return;
+        }
+        System.out.println("WLM_VISUAL client queued capture request: " + name);
         if (!installed) {
             MinecraftForge.EVENT_BUS.register(VisualHarnessScreenshot.class);
             installed = true;
         }
-        pending = name.replaceAll("[^a-zA-Z0-9._-]", "_");
-        settleTicks = 0;
     }
 
     @SubscribeEvent
+    public static void logout(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) { QUEUE.clearPending(); }
+
+    @SubscribeEvent
     public static void tick(TickEvent.ClientTickEvent event) {
-        if (event.phase != TickEvent.Phase.END || pending == null) return;
+        if (event.phase != TickEvent.Phase.END) return;
         Minecraft minecraft = Minecraft.getInstance();
-        if (!(minecraft.screen instanceof SchematicannonScreen) || ++settleTicks < 20) return;
-        String fileName = pending.endsWith(".png") ? pending : pending + ".png";
-        pending = null;
-        Screenshot.grab(minecraft.gameDirectory, fileName, minecraft.getMainRenderTarget(), message -> {
-            Path output = minecraft.gameDirectory.toPath().resolve("screenshots").resolve(fileName);
-            if (!Files.isRegularFile(output)) throw new IllegalStateException("WLM visual screenshot failed: " + message.getString());
-            System.out.println("WLM_VISUAL captured " + output.toAbsolutePath());
-        });
+        String fileName = QUEUE.tick(minecraft.screen instanceof SchematicannonScreen);
+        if (fileName == null) return;
+        Path output = minecraft.gameDirectory.toPath().resolve("screenshots").resolve(fileName);
+        if (Files.exists(output, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            QUEUE.done(fileName);
+            System.err.println("WLM_VISUAL capture refused: output already exists " + fileName);
+            return;
+        }
+        try {
+            Screenshot.grab(minecraft.gameDirectory, fileName, minecraft.getMainRenderTarget(), message -> minecraft.execute(() -> {
+                QUEUE.done(fileName);
+                if (!Files.isRegularFile(output)) throw new IllegalStateException("WLM visual screenshot failed: " + message.getString());
+                System.out.println("WLM_VISUAL captured " + output.toAbsolutePath());
+            }));
+        } catch (RuntimeException | Error failure) {
+            QUEUE.done(fileName);
+            throw failure;
+        }
     }
 }

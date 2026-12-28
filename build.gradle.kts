@@ -95,18 +95,28 @@ repositories {
     maven("https://maven.tterrag.com/")
     maven("https://www.cursemaven.com") { content { includeGroup("curse.maven") } }
     mavenCentral()
-    ivy {
-        name = "worldAxiomCompileOnlyApis"
-        // Explicit nonshipping API fixtures: callers bind and hash this directory.
-        // Never package these files or silently resolve a candidate worktree.
-        val apiDirectory = providers.environmentVariable("BC_WORLD_AXIOM_COMPILE_JAR_DIR").orNull
-        require(!apiDirectory.isNullOrBlank()) {
-            "Set BC_WORLD_AXIOM_COMPILE_JAR_DIR to a verified compile-only API fixture directory"
+    exclusiveContent {
+        forRepository {
+            ivy {
+                name = "worldAxiomCompileOnlyApis"
+                // Explicit nonshipping API fixtures: callers bind and hash this directory.
+                val apiDirectory = providers.environmentVariable("BC_WORLD_AXIOM_COMPILE_JAR_DIR").orElse("")
+                    .map { configured ->
+                        require(configured.isNotBlank()) {
+                            "Set BC_WORLD_AXIOM_COMPILE_JAR_DIR to a verified compile-only API fixture directory"
+                        }
+                        file(configured).also { require(it.isDirectory) { "Compile-only API fixture directory does not exist: $it" } }.toURI()
+                    }
+                setUrl(apiDirectory)
+                patternLayout { artifact("[artifact]-[revision].[ext]") }
+                metadataSources { artifact() }
+            }
         }
-        url = uri(file(apiDirectory))
-        patternLayout { artifact("[artifact]-[revision].[ext]") }
-        metadataSources { artifact() }
-        content { includeGroup("worldcondenser.lab") }
+        filter {
+            // ForgeGradle resolves its synthetic _mapped_ variants through its own local
+            // deobfuscation repository. All untransformed fixture inputs are local-only.
+            includeVersionByRegex("worldcondenser\\.lab", ".+", "(?!.*_mapped_).+")
+        }
     }
 }
 
@@ -145,6 +155,7 @@ dependencies {
 }
 
 tasks.named<Jar>("jar") {
+    destinationDirectory = layout.buildDirectory.dir("intermediates/forge-runtime")
     // Retain the old search sources for historical tests, not in the runtime artifact.
     val own = "com/goodcontent/lineage"
     exclude("$own/InitialSpawn*.class", "$own/SingleplayerInitialSpawn*.class",
@@ -159,6 +170,7 @@ tasks.named<Jar>("jar") {
 val feasibilityHarnessJar by tasks.registering(Jar::class) {
     dependsOn(tasks.named("feasibilityHarnessClasses"))
     archiveClassifier.set("native-fixtures")
+    destinationDirectory = layout.buildDirectory.dir("intermediates/forge-native-fixtures")
     from(feasibilityHarness.output)
 }
 extensions.getByName("reobf").withGroovyBuilder { "create"("feasibilityHarnessJar") }

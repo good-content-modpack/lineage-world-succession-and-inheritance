@@ -80,10 +80,8 @@ public final class WorldCondenserInterfaceBlock extends BaseEntityBlock {
                 serverPlayer.displayClientMessage(Component.literal("Place the Condenser two blocks above an unbound Font, with open space between."), true);
                 return InteractionResult.CONSUME;
             }
-            String episodeId=java.util.UUID.nameUUIDFromBytes((serverPlayer.getUUID()+":"+level.dimension().location()+":"+pos.asLong()).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
-            net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(new WorldCondenserAccessedEvent(
-                    serverPlayer, level.dimension(), pos, episodeId));
             if (!PrestigeNetwork.allowPhysicalOpen(serverPlayer)) return InteractionResult.CONSUME;
+            var previous = serverPlayer.containerMenu;
             try {
                 NetworkHooks.openScreen(serverPlayer, condenser, buffer -> {
                     buffer.writeBlockPos(pos);
@@ -95,6 +93,16 @@ public final class WorldCondenserInterfaceBlock extends BaseEntityBlock {
             } catch (RuntimeException error) {
                 PrestigeMod.LOGGER.error("World Condenser menu failed to open", error);
                 serverPlayer.displayClientMessage(Component.literal("World Condenser failed to open; check the server log."), false);
+                return InteractionResult.CONSUME;
+            }
+            boolean opened = serverPlayer.containerMenu != previous && serverPlayer.containerMenu instanceof WorldCondenserMenu actual
+                    && !actual.remote() && actual.pos().equals(pos);
+            if (CondenserInteractionState.reportsAccess(serverPlayer.hasPermissions(4), opened)) {
+                String episodeId = java.util.UUID.nameUUIDFromBytes((serverPlayer.getUUID() + ":" + level.dimension().location()
+                        + ":" + pos.asLong()).getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+                try {
+                    net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(new WorldCondenserAccessedEvent(serverPlayer, level.dimension(), pos, episodeId));
+                } catch (RuntimeException error) { PrestigeMod.LOGGER.warn("World Condenser access observer failed", error); }
             }
         }
         return InteractionResult.sidedSuccess(level.isClientSide);

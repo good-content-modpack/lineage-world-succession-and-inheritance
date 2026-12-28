@@ -23,7 +23,7 @@ public final class FeasibilityMod {
         FMLJavaModLoadingContext.get().getModEventBus().addListener(this::registerTests);
         if ("recipes".equals(System.getProperty("world_axioms.campaign"))
                 && "queuedwheelpositiveandnegativeafternaturalticks".equals(
-                        System.getProperty("world_axioms.test", "").toLowerCase(java.util.Locale.ROOT))) {
+                        NativeFixtureRunner.canonicalSelector(System.getProperty("world_axioms.test", "")))) {
             // A server-stop/cancel can prevent delayed GameTest callbacks. Keep
             // a separate test-only owner teardown hook; it never grants PASS.
             MinecraftForge.EVENT_BUS.addListener(RecipeAxiomGameTests::stopOwnedQueuedWheel);
@@ -42,7 +42,7 @@ public final class FeasibilityMod {
             case "hazards-support" -> {
                 if (!Boolean.getBoolean("world_axioms.nativeFixtures")
                         || !"nativependinglootandrealmaterialization".equals(
-                                System.getProperty("world_axioms.test", "").toLowerCase(java.util.Locale.ROOT)))
+                                NativeFixtureRunner.canonicalSelector(System.getProperty("world_axioms.test", ""))))
                     throw new IllegalArgumentException("Hazards support fixtures require the native runner and one exact approved bare test name");
                 yield List.of(HazardsLootGuardNativeTests.class);
             }

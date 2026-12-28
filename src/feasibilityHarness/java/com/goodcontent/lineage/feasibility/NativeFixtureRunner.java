@@ -61,6 +61,7 @@ import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.server.ServerStartedEvent;
+import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.event.server.ServerStoppedEvent;
 import net.minecraftforge.gametest.ForgeGameTestHooks;
 import org.slf4j.Logger;
@@ -68,6 +69,7 @@ import org.slf4j.Logger;
 /** Non-shipping bridge to the native GameTest framework on an actual dedicated fixture server. */
 public final class NativeFixtureRunner {
     private static final Logger LOG = LogUtils.getLogger();
+    private static final long PREPARATION_TIMEOUT = TimeUnit.MINUTES.toNanos(3);
     private static final TicketType<UUID> PREPARATION_TICKET = TicketType.create("axioms_native_preparation", Comparator.<UUID>naturalOrder());
     private static boolean installed;
     private static Supplier<List<Class<?>>> classes;
@@ -88,6 +90,7 @@ public final class NativeFixtureRunner {
         MinecraftForge.EVENT_BUS.addListener(NativeFixtureRunner::started);
         MinecraftForge.EVENT_BUS.addListener(NativeFixtureRunner::tick);
         MinecraftForge.EVENT_BUS.addListener(NativeFixtureRunner::commands);
+        MinecraftForge.EVENT_BUS.addListener(NativeFixtureRunner::stopping);
         MinecraftForge.EVENT_BUS.addListener(NativeFixtureRunner::stopped);
     }
 
@@ -143,10 +146,13 @@ public final class NativeFixtureRunner {
                         return 0;
                     }
                     autoAttempted = true;
-                    begin(target);
-                    context.getSource().sendSuccess(() -> Component.literal("Native fixture campaign: "
-                            + (campaign == null ? "initialization failed; see server log" : campaign.id)), false);
-                    return campaign != null ? 1 : 0;
+                    if (!begin(target)) {
+                        context.getSource().sendFailure(Component.literal("Native fixture initialization failed; see server log and any FAIL receipt."));
+                        return 0;
+                    }
+                    UUID id = campaign.id;
+                    context.getSource().sendSuccess(() -> Component.literal("Native fixture preparation started: " + id), false);
+                    return 1;
                 })));
     }
 
@@ -211,18 +217,20 @@ public final class NativeFixtureRunner {
         }
     }
 
-    private static void begin(MinecraftServer target) {
+    static String canonicalSelector(String value) { return value.toLowerCase(java.util.Locale.ROOT); }
+
+    private static boolean begin(MinecraftServer target) {
         campaign = null;
         if ("lifecycle".equals(System.getProperty("world_axioms.campaign"))) {
             try { LifecycleFixtureGuard.requireDisposable(target); }
             catch (IOException | IllegalArgumentException error) {
                 LOG.error("Native lifecycle fixture refused: no verified disposable server world", error);
-                return;
+                return false;
             }
         }
         if (pendingSuccession(target)) {
             LOG.warn("Native fixture start refused: successor/reset request appeared; world left untouched.");
-            return;
+            return false;
         }
         Campaign next;
         try {
@@ -232,17 +240,13 @@ public final class NativeFixtureRunner {
             Files.createDirectory(next.directory);
         } catch (IOException error) {
             LOG.error("Cannot allocate a fresh native fixture evidence directory; no tests started", error);
-            return;
+            return false;
         }
         campaign = next;
         try {
             if (!next.processProvenance.has("process_started_at")
                     || next.processProvenance.get("process_id").getAsLong() <= 0)
                 throw new IllegalStateException("Public current process PID/startInstant unavailable; cannot qualify native provenance");
-            Path resultsFile = next.directory.resolve("results.json");
-            Path worldDirectory = target.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> finalizeShutdownEvidence(resultsFile, worldDirectory),
-                    "axioms-native-save-evidence-" + next.id));
             for (Class<?> type : selectedClasses) next.classNames.add(type.getName());
             if (registrationError != null) throw new IllegalStateException("Native class registration failed", registrationError);
             List<Class<?>> selected = selectedClasses;
@@ -259,7 +263,7 @@ public final class NativeFixtureRunner {
                         throw new IllegalStateException("Duplicate native test name: " + function.getTestName());
                 }
             }
-            String only = System.getProperty("world_axioms.test", "");
+            String only = canonicalSelector(System.getProperty("world_axioms.test", ""));
             if (!only.isBlank()) {
                 TestFunction selectedFunction = functions.get(only);
                 if (selectedFunction == null) throw new IllegalArgumentException("Unknown exact native test: " + only);
@@ -290,10 +294,12 @@ public final class NativeFixtureRunner {
                 return thread;
             });
             write(next, "PREPARING"); // No native cases/clocks/body execution before all 25 real FULL chunks.
+            return true;
         } catch (Throwable error) {
             next.fatal = error;
             LOG.error("Native fixture campaign initialization failed: " + next.id, error);
             failInitialization(next);
+            return false;
         }
     }
 
@@ -306,9 +312,18 @@ public final class NativeFixtureRunner {
         return List.copyOf(positions);
     }
 
+    static void checkPreparationDeadline(long now, long began, List<ChunkPos> required, Map<ChunkPos, String> states) {
+        if (now - began >= PREPARATION_TIMEOUT) {
+            List<ChunkPos> unsettled = required.stream().filter(pos -> !"DONE".equals(states.get(pos))).toList();
+            if (!unsettled.isEmpty())
+                throw new IllegalStateException("Native FULL preparation expired; unsettled chunks " + unsettled);
+        }
+    }
+
     private static void prepareTick(Campaign current) throws IOException {
         if (pendingSuccession(current.server)) throw new IllegalStateException("Succession request appeared during preparation");
         current.preparationTicks++;
+        checkPreparationDeadline(System.nanoTime(), current.preparationStarted, current.preparationChunks, current.preparationStatus);
         var source = current.server.overworld().getChunkSource();
         // Tickets are established at least one ordinary server tick before their false-create request.
         // The public API's OFF-thread branch marshals native scheduling to its main-thread executor;
@@ -365,6 +380,7 @@ public final class NativeFixtureRunner {
         current.preparing = false;
         current.preparationFinished = System.nanoTime();
         write(current, "RUNNING"); // Native case timeouts remain owned by runTests, not the preparation clock.
+        current.handoffAttempted = true;
         current.infos.addAll(GameTestRunner.runTests(current.functions, current.origin, Rotation.NONE, level, GameTestTicker.SINGLETON, 4));
         if (current.infos.size() != current.functions.size()) throw new IllegalStateException("Native runner returned an unexpected case count");
         for (ChunkPos pos : current.preparationChunks)
@@ -372,6 +388,7 @@ public final class NativeFixtureRunner {
                 throw new IllegalStateException("Native framework did not take ownership of prepared region: " + pos);
         current.frameworkOwnsPreparation = true;
         releasePreparation(current); // Remove only OUR custom UUID tickets; never alter native forced flags.
+        current.acceptingCallbacks = true;
         GameTestListener listener = new GameTestListener() {
             @Override public void testStructureLoaded(GameTestInfo info) { record(current, "structure_loaded", info); }
             @Override public void testPassed(GameTestInfo info) { record(current, "passed", info); }
@@ -387,29 +404,53 @@ public final class NativeFixtureRunner {
     }
 
     private static void releasePreparation(Campaign current) {
-        var source = current.server.overworld().getChunkSource();
-        for (ChunkPos pos : current.preparationTickets) source.removeRegionTicket(PREPARATION_TICKET, pos, 0, current.id);
-        current.preparationTickets.clear();
-        if (current.requestExecutor != null) current.requestExecutor.shutdownNow();
+        try {
+            if (!current.preparationTickets.isEmpty()) {
+                var source = current.server.overworld().getChunkSource();
+                RuntimeException failure = null;
+                for (ChunkPos pos : List.copyOf(current.preparationTickets)) {
+                    try {
+                        source.removeRegionTicket(PREPARATION_TICKET, pos, 0, current.id);
+                        current.preparationTickets.remove(pos);
+                    } catch (RuntimeException error) {
+                        if (failure == null) failure = new IllegalStateException("Cannot release all owned preparation tickets");
+                        failure.addSuppressed(error);
+                    }
+                }
+                if (failure != null) throw failure;
+            }
+        } finally {
+            current.preparationFutures.values().forEach(future -> future.cancel(false));
+            if (current.requestExecutor != null) current.requestExecutor.shutdownNow();
+        }
     }
 
     private static void failInitialization(Campaign current) {
         current.finished = true;
+        current.acceptingCallbacks = false;
         current.worldSaved = false;
+        boolean published = false;
         try {
-            // Publish the real failure BEFORE any potentially blocking world save/normal shutdown.
-            // Native03 proved a synchronous END-tick flush can watchdog before publishing a manifest.
+            // Publish the failure before stopping: synchronous END-tick saves may watchdog.
             write(current, "FAIL");
+            published = true;
             LOG.error("Native fixture initialization FAIL published {}; world_saved=false", current.directory);
-            releasePreparation(current);
-            if (Boolean.getBoolean("world_axioms.stopAfterFixtures")) current.server.halt(false);
         } catch (IOException error) {
-            releasePreparation(current);
-            LOG.error("Cannot persist native initialization FAIL; server will NOT auto-stop " + current.id, error);
+            LOG.error("Cannot persist native initialization FAIL " + current.id, error);
+        } finally {
+            try { releasePreparation(current); }
+            catch (RuntimeException error) {
+                LOG.error("Failed to release owned preparation tickets; stopping contaminated fixture", error);
+                current.handoffAttempted = true;
+            }
+            // Once native work might have escaped, never keep ticking the partially handed-off batch.
+            if (current.handoffAttempted || (published && Boolean.getBoolean("world_axioms.stopAfterFixtures")))
+                current.server.halt(false);
         }
     }
 
     private static void record(Campaign current, String event, GameTestInfo info) {
+        if (current.finished || !current.acceptingCallbacks || !current.infos.contains(info)) return;
         JsonObject row = new JsonObject(); row.addProperty("event", event); row.addProperty("name", info.getTestName());
         row.addProperty("at", Instant.now().toString()); row.addProperty("required", info.isRequired());
         row.addProperty("completed", info.isDone());
@@ -431,6 +472,7 @@ public final class NativeFixtureRunner {
     private static void finish(Campaign current) {
         if (current.finished) return;
         current.finished = true;
+        current.acceptingCallbacks = false;
         current.worldSaved = false;
         current.saveMode = "normal_shutdown";
         current.saveError = new IllegalStateException("Awaiting post-case normal shutdown save evidence");
@@ -524,12 +566,15 @@ public final class NativeFixtureRunner {
         try (FileChannel directory = FileChannel.open(resultsFile.getParent(), StandardOpenOption.READ)) { directory.force(true); }
     }
 
-    /** Disk-only, conservative shutdown-hook receipt. Never saves, waits for a server, or runs a world API. */
-    static void finalizeShutdownEvidence(Path resultsFile, Path worldDirectory) {
+    record ShutdownBoundary(Instant began, Path serverLog, long logOffset, Object logKey, List<ChunkPos> chunks) {}
+
+    /** ServerStopped owns this one publication; a JVM shutdown hook cannot race native saving. */
+    static void finalizeShutdownEvidence(Path resultsFile, Path worldDirectory, ShutdownBoundary boundary) {
         try {
             JsonObject result = JsonParser.parseString(Files.readString(resultsFile)).getAsJsonObject();
             // A crash before finish must preserve RUNNING-with-cases, not manufacture final acceptance.
-            if (!result.has("save_mode") || !"normal_shutdown".equals(result.get("save_mode").getAsString())) return;
+            if (!result.has("save_mode") || !"normal_shutdown".equals(result.get("save_mode").getAsString())
+                    || (result.has("world_saved") && result.get("world_saved").getAsBoolean())) return;
             result.addProperty("world_saved", false);
             result.remove("save_evidence");
             try {
@@ -545,22 +590,36 @@ public final class NativeFixtureRunner {
                 if (result.get("expected").getAsInt() <= 0
                         || result.get("completed").getAsInt() != result.get("expected").getAsInt())
                     throw new IOException("Incomplete native campaign");
-                Path levelDat = worldDirectory.resolve("level.dat");
-                JsonObject levelEvidence = postCaseFileEvidence(levelDat, lastCase);
+                if (boundary == null || boundary.chunks().isEmpty() || boundary.began().isBefore(lastCase))
+                    throw new IOException("Clean stop boundary or exact affected chunks missing");
+                requireCleanSaveLog(boundary);
+                Path lockPath = worldDirectory.resolve("session.lock");
+                JsonObject levelEvidence;
                 JsonObject regionHashes = new JsonObject();
-                try (var files = Files.list(worldDirectory.resolve("region"))) {
-                    for (Path region : files.filter(path -> path.getFileName().toString().matches("r\\.-?\\d+\\.-?\\d+\\.mca")).sorted().toList()) {
-                        BasicFileAttributes attrs = Files.readAttributes(region, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
-                        if (!attrs.isRegularFile()) throw new IOException("Nonregular region file");
-                        if (attrs.lastModifiedTime().toInstant().isAfter(lastCase))
-                            regionHashes.add(region.getFileName().toString(), postCaseFileEvidence(region, lastCase));
+                // The normal stop must release the actual vanilla session lock before evidence can be read.
+                try (FileChannel channel = FileChannel.open(lockPath, StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
+                    var lock = channel.tryLock();
+                    if (lock == null) throw new IOException("World remains locked; cannot prove completed shutdown");
+                    try (lock) {
+                        levelEvidence = postCaseFileEvidence(worldDirectory.resolve("level.dat"), boundary.began());
+                        for (ChunkPos chunk : boundary.chunks()) {
+                            String name = "r." + Math.floorDiv(chunk.x, 32) + "." + Math.floorDiv(chunk.z, 32) + ".mca";
+                            Path region = worldDirectory.resolve("region").resolve(name);
+                            requireSavedChunk(region, chunk, boundary.began());
+                            if (!regionHashes.has(name)) regionHashes.add(name, postCaseFileEvidence(region, boundary.began()));
+                        }
                     }
                 }
-                if (regionHashes.size() == 0) throw new IOException("No region mtime strictly after last case completion");
                 JsonObject evidence = new JsonObject();
                 evidence.addProperty("level_dat_sha256", levelEvidence.get("sha256").getAsString());
                 evidence.addProperty("region_files", regionHashes.size());
                 evidence.addProperty("verified_at", Instant.now().toString());
+                evidence.addProperty("normal_stop_started_at", boundary.began().toString());
+                JsonArray chunks = new JsonArray();
+                for (ChunkPos chunk : boundary.chunks()) {
+                    JsonObject row = new JsonObject(); row.addProperty("x", chunk.x); row.addProperty("z", chunk.z); chunks.add(row);
+                }
+                evidence.add("fixture_chunks", chunks);
                 evidence.add("level_dat", levelEvidence);
                 evidence.add("region_evidence", regionHashes);
                 result.add("save_evidence", evidence);
@@ -577,6 +636,44 @@ public final class NativeFixtureRunner {
         }
     }
 
+    private static void requireCleanSaveLog(ShutdownBoundary boundary) throws IOException {
+        BasicFileAttributes attrs = Files.readAttributes(boundary.serverLog(), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+        long bytes = attrs.size() - boundary.logOffset();
+        if (!attrs.isRegularFile() || !java.util.Objects.equals(attrs.fileKey(), boundary.logKey()) || bytes <= 0 || bytes > 4L * 1024 * 1024)
+            throw new IOException("Current native save log is missing, rotated or outside its evidence bound");
+        ByteBuffer raw = ByteBuffer.allocate((int) bytes);
+        try (FileChannel channel = FileChannel.open(boundary.serverLog(), StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            channel.position(boundary.logOffset());
+            while (raw.hasRemaining()) if (channel.read(raw) < 0) throw new IOException("Short native save log");
+        }
+        String text = new String(raw.array(), StandardCharsets.UTF_8);
+        if (text.lines().anyMatch(line -> line.matches("^\\[[^\\]]+\\] \\[[^/\\]]+/(?:ERROR|FATAL)\\] .*$")))
+            throw new IOException("Native shutdown reported a server error");
+        String prefix = "^\\[[^\\]]+\\] \\[Server thread/INFO\\] \\[(?:net\\.minecraft\\.server\\.MinecraftServer/|minecraft/MinecraftServer)\\]: ";
+        if (text.lines().noneMatch(line -> line.matches(prefix + "Stopping server$"))
+                || text.lines().noneMatch(line -> line.matches(prefix + "ThreadedAnvilChunkStorage: All dimensions are saved$")))
+            throw new IOException("Pinned native stop/save completion records missing");
+    }
+
+    private static void requireSavedChunk(Path region, ChunkPos chunk, Instant stopBegan) throws IOException {
+        int index = Math.floorMod(chunk.x, 32) + Math.floorMod(chunk.z, 32) * 32;
+        try (FileChannel channel = FileChannel.open(region, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)) {
+            int location = readRegionInt(channel, index * 4L);
+            int sector = location >>> 8, count = location & 255;
+            long timestamp = Integer.toUnsignedLong(readRegionInt(channel, 4096L + index * 4L));
+            if (sector < 2 || count == 0 || (sector + (long) count) * 4096L > channel.size()
+                    || timestamp < stopBegan.getEpochSecond())
+                throw new IOException("No valid post-boundary Anvil entry for fixture chunk " + chunk);
+        }
+    }
+
+    private static int readRegionInt(FileChannel channel, long offset) throws IOException {
+        ByteBuffer buffer = ByteBuffer.allocate(Integer.BYTES);
+        channel.position(offset);
+        while (buffer.hasRemaining()) if (channel.read(buffer) < 0) throw new IOException("Truncated region header");
+        return buffer.flip().getInt();
+    }
+
     private static JsonObject postCaseFileEvidence(Path path, Instant lastCase) throws IOException {
         BasicFileAttributes before = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
         if (!before.isRegularFile() || before.size() == 0 || !before.lastModifiedTime().toInstant().isAfter(lastCase))
@@ -584,7 +681,7 @@ public final class NativeFixtureRunner {
         MessageDigest digest;
         try { digest = MessageDigest.getInstance("SHA-256"); }
         catch (NoSuchAlgorithmException impossible) { throw new IOException(impossible); }
-        try (var input = Files.newInputStream(path)) {
+        try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
             byte[] buffer = new byte[65536];
             for (int count; (count = input.read(buffer)) != -1;) digest.update(buffer, 0, count);
         }
@@ -603,29 +700,75 @@ public final class NativeFixtureRunner {
     private static String stack(Throwable error) {
         StringWriter buffer = new StringWriter(); error.printStackTrace(new PrintWriter(buffer)); return buffer.toString();
     }
+    private static void stopping(ServerStoppingEvent event) {
+        Campaign current = campaign;
+        if (event.getServer() != server || current == null) return;
+        try {
+            releasePreparation(current); // Levels are still live at this event.
+            if (!current.finished || current.caseStatus == null || current.lastCaseCompletedAt == null) return;
+            var level = current.server.overworld();
+            Set<ChunkPos> chunks = new java.util.LinkedHashSet<>();
+            for (GameTestInfo info : current.infos) {
+                if (!info.isDone() || info.getStructureBlockPos() == null) throw new IOException("Fixture case has no saved location");
+                chunks.add(new ChunkPos(info.getStructureBlockPos()));
+                var bounds = info.getStructureBounds();
+                int minX = ((int) Math.floor(bounds.minX)) >> 4, maxX = ((int) Math.floor(Math.nextDown(bounds.maxX))) >> 4;
+                int minZ = ((int) Math.floor(bounds.minZ)) >> 4, maxZ = ((int) Math.floor(Math.nextDown(bounds.maxZ))) >> 4;
+                if ((long) maxX - minX > 64 || (long) maxZ - minZ > 64) throw new IOException("Unbounded fixture footprint");
+                for (int x = minX; x <= maxX; x++) for (int z = minZ; z <= maxZ; z++) chunks.add(new ChunkPos(x, z));
+                if (chunks.size() > 4096) throw new IOException("Too many fixture chunks for shutdown evidence");
+            }
+            var affected = new ArrayList<net.minecraft.world.level.chunk.LevelChunk>();
+            for (ChunkPos pos : chunks) {
+                var loaded = level.getChunkSource().getChunkNow(pos.x, pos.z);
+                if (loaded == null) throw new IOException("Fixture chunk no longer loaded before shutdown: " + pos);
+                affected.add(loaded);
+            }
+            Path log = current.server.getServerDirectory().toPath().toAbsolutePath().resolve("logs/latest.log");
+            var attrs = Files.readAttributes(log, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attrs.isRegularFile()) throw new IOException("Missing pinned server log");
+            current.boundary = new ShutdownBoundary(Instant.now(), log, attrs.size(), attrs.fileKey(), List.copyOf(chunks));
+            // Only completed fixture footprints are queued for the existing normal save, not generated or saved here.
+            affected.forEach(chunk -> chunk.setUnsaved(true));
+        } catch (RuntimeException | IOException error) {
+            current.boundary = null;
+            LOG.error("Unable to establish native fixture save boundary", error);
+        }
+    }
+
     private static void stopped(ServerStoppedEvent event) {
         if (event.getServer() != server) return;
-        if (campaign != null) releasePreparation(campaign);
+        if (campaign != null && campaign.requestExecutor != null) campaign.requestExecutor.shutdownNow();
         if (campaign != null && !campaign.finished) {
             campaign.fatal = new IllegalStateException("Server stopped before all native fixtures completed");
             campaign.finished = true;
+            campaign.acceptingCallbacks = false;
             try { write(campaign, "FAIL"); } catch (IOException error) { LOG.error("Cannot persist interrupted native fixture campaign", error); }
+        } else if (campaign != null) {
+            finalizeShutdownEvidence(campaign.directory.resolve("results.json"), campaign.worldDirectory, campaign.boundary);
         }
         server = null; campaign = null; selectedClasses = List.of(); registrationError = null; registeredFunctions.clear();
     }
     private static final class Campaign {
-        final MinecraftServer server; final UUID id; final Path directory; final String startedAt = Instant.now().toString();
+        final MinecraftServer server; final UUID id; final Path directory, worldDirectory; final String startedAt = Instant.now().toString();
         final JsonObject processProvenance = currentProcessProvenance();
         final List<String> classNames = new ArrayList<>(); final List<TestFunction> functions = new ArrayList<>();
         final List<GameTestInfo> infos = new ArrayList<>(); final List<JsonObject> events = new ArrayList<>();
         BlockPos origin; Throwable fatal, saveError; boolean finished, worldSaved;
+        ShutdownBoundary boundary;
         String lastCaseCompletedAt, caseStatus, saveMode;
         final Set<GameTestInfo> persistedCompletions = Collections.newSetFromMap(new IdentityHashMap<>());
         final List<ChunkPos> preparationChunks = new ArrayList<>(), preparationTickets = new ArrayList<>();
         final Map<ChunkPos, CompletableFuture<Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>>> preparationFutures = new LinkedHashMap<>();
         final Map<ChunkPos, String> preparationStatus = new LinkedHashMap<>();
-        boolean preparing, frameworkOwnsPreparation; int preparationTicks, preparationCompleted;
+        boolean preparing, frameworkOwnsPreparation, acceptingCallbacks, handoffAttempted;
+        int preparationTicks, preparationCompleted;
         long preparationStarted, preparationFinished; Thread preparationThread; ThreadPoolExecutor requestExecutor;
-        Campaign(MinecraftServer server, UUID id, Path base) { this.server = server; this.id = id; this.directory = base.resolve(id.toString()); }
+        Campaign(MinecraftServer server, UUID id, Path base) {
+            this.server = server;
+            this.id = id;
+            this.directory = base.resolve(id.toString());
+            this.worldDirectory = server.getWorldPath(LevelResource.ROOT).toAbsolutePath().normalize();
+        }
     }
 }

@@ -10,13 +10,12 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Set;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
@@ -32,6 +31,7 @@ public final class PrestigeArchiveVerifier {
     // A path is base64-encoded on one line. This is well above the host's file path limit.
     static final int MAX_MANIFEST_LINE_BYTES = 256 * 1024;
 
+    private record SourceRow(Path source, String path, String prefix, long size) {}
     private record FileRow(String path, long size, String sha256) {}
     private record Manifest(String lineage, String transaction, List<FileRow> files) {}
 
@@ -58,6 +58,11 @@ public final class PrestigeArchiveVerifier {
     }
 
     static void generateManifest(Path worldRaw, Path outputRaw, String lineage, String transaction) throws Exception {
+        generateManifest(worldRaw, outputRaw, lineage, transaction, MAX_MANIFEST_BYTES);
+    }
+
+    static void generateManifest(Path worldRaw, Path outputRaw, String lineage, String transaction, long byteLimit) throws Exception {
+        if (byteLimit < 0 || byteLimit > MAX_MANIFEST_BYTES) throw new IllegalArgumentException("invalid manifest byte budget");
         validateId("lineage", lineage);
         validateId("transaction", transaction);
         Path worldPath = worldRaw.toAbsolutePath().normalize();
@@ -82,42 +87,44 @@ public final class PrestigeArchiveVerifier {
             throw new IllegalArgumentException("manifest output must not be a symbolic link: " + output);
         }
 
-        List<Path> files = new ArrayList<>();
+        String headerPrefix = MANIFEST_MAGIC + "\nlineage\t" + lineage + "\ntransaction\t" + transaction + "\nfile_count\t";
+        List<SourceRow> files = new ArrayList<>();
+        long rowBytes = 0;
         try (var paths = Files.walk(world)) {
-            for (Path path : paths.toList()) {
-                if (Files.isSymbolicLink(path)) {
-                    throw new IllegalArgumentException("symbolic links are forbidden in a world archive: " + world.relativize(path));
+            var iterator = paths.iterator();
+            while (iterator.hasNext()) {
+                Path path = iterator.next();
+                var attributes = Files.readAttributes(path, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                if (attributes.isDirectory()) continue;
+                if (!attributes.isRegularFile()) {
+                    throw new IllegalArgumentException("symbolic links and special files are forbidden in a world archive: " + world.relativize(path));
                 }
-                if (Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
-                    files.add(path);
-                } else if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) {
-                    throw new IllegalArgumentException("special files are forbidden in a world archive: " + world.relativize(path));
+                String relative = relativePath(world, path);
+                String encoded = Base64.getUrlEncoder().withoutPadding()
+                        .encodeToString(relative.getBytes(StandardCharsets.UTF_8));
+                String prefix = "file\t" + encoded + "\t" + attributes.size() + "\t";
+                int lineBytes = prefix.length() + 64; // ASCII fields; SHA-256 hex is fixed-width.
+                if (lineBytes > MAX_MANIFEST_LINE_BYTES) throw new IllegalArgumentException("archive manifest line exceeds size limit");
+                rowBytes += lineBytes + 1L;
+                if (rowBytes + headerPrefix.length() + Integer.toString(files.size() + 1).length() + 1L > byteLimit) {
+                    throw new IllegalArgumentException("archive manifest exceeds size limit");
                 }
+                files.add(new SourceRow(path, relative, prefix, attributes.size()));
             }
         }
-        files.sort((left, right) -> relativePath(world, left).compareTo(relativePath(world, right)));
+        if (files.stream().noneMatch(file -> file.path().equals("level.dat"))) throw new IOException("archive manifest lacks level.dat");
+        files.sort(java.util.Comparator.comparing(SourceRow::path));
 
-        StringBuilder manifest = new StringBuilder();
-        manifest.append(MANIFEST_MAGIC).append('\n')
-                .append("lineage\t").append(lineage).append('\n')
-                .append("transaction\t").append(transaction).append('\n')
-                .append("file_count\t").append(files.size()).append('\n');
-        for (Path file : files) {
-            String relative = relativePath(world, file);
-            String encoded = Base64.getUrlEncoder().withoutPadding()
-                    .encodeToString(relative.getBytes(StandardCharsets.UTF_8));
-            long size = Files.size(file);
-            manifest.append("file\t").append(encoded).append('\t').append(size).append('\t')
-                    .append(sha256(Files.newInputStream(file), size, relative)).append('\n');
-            if (manifest.length() > MAX_MANIFEST_BYTES) {
-                throw new IllegalArgumentException("archive manifest exceeds size limit");
-            }
-        }
-        byte[] raw = manifest.toString().getBytes(StandardCharsets.UTF_8);
-        parseManifest(raw);
         Path temporary = Files.createTempFile(parent, output.getFileName() + ".", ".tmp");
         try {
-            Files.write(temporary, raw);
+            try (var writer = Files.newBufferedWriter(temporary, StandardCharsets.UTF_8)) {
+                writer.write(headerPrefix + files.size() + '\n');
+                for (SourceRow file : files) {
+                    writer.write(file.prefix());
+                    writer.write(sha256(Files.newInputStream(file.source(), LinkOption.NOFOLLOW_LINKS), file.size(), file.path()));
+                    writer.write('\n');
+                }
+            }
             try {
                 Files.move(temporary, output, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (java.nio.file.AtomicMoveNotSupportedException ignored) {
@@ -133,10 +140,11 @@ public final class PrestigeArchiveVerifier {
     private static String relativePath(Path world, Path file) {
         String relative = world.relativize(file).toString().replace(file.getFileSystem().getSeparator(), "/");
         validateRelativePath(relative);
+        if (!world.resolve(relative).equals(file)) throw new IllegalArgumentException("non-round-trippable source path: " + relative);
         return relative;
     }
 
-    private static void verify(Path archiveRaw, Path externalRaw, String expectedLineage,
+    static void verify(Path archiveRaw, Path externalRaw, String expectedLineage,
                                String expectedTransaction) throws Exception {
         validateId("lineage", expectedLineage);
         validateId("transaction", expectedTransaction);
@@ -151,19 +159,7 @@ public final class PrestigeArchiveVerifier {
 
         Manifest manifest;
         try (ZipFile zip = new ZipFile(archive.toFile())) {
-            List<? extends ZipEntry> entries = zip.stream().toList();
-            Set<String> names = new HashSet<>();
-            for (ZipEntry entry : entries) {
-                if (!names.add(entry.getName())) throw new IllegalArgumentException("duplicate ZIP entry: " + entry.getName());
-                if (entry.isDirectory()) throw new IllegalArgumentException("directory ZIP entry is forbidden: " + entry.getName());
-                if (!entry.getName().equals(MANIFEST_NAME)) {
-                    if (!entry.getName().startsWith("world/")) {
-                        throw new IllegalArgumentException("unexpected ZIP entry root: " + entry.getName());
-                    }
-                    validateRelativePath(entry.getName().substring("world/".length()));
-                }
-            }
-            ZipEntry manifestEntry = zip.getEntry(MANIFEST_NAME);
+            ZipEntry manifestEntry = exactEntry(zip, MANIFEST_NAME);
             if (manifestEntry == null) throw new IllegalArgumentException("archive manifest is missing");
             if (manifestEntry.getSize() < 0 || manifestEntry.getSize() > MAX_MANIFEST_BYTES) {
                 throw new IllegalArgumentException("archive manifest is oversized");
@@ -177,15 +173,17 @@ public final class PrestigeArchiveVerifier {
             if (!manifest.lineage().equals(expectedLineage)) throw new IllegalArgumentException("archive lineage mismatch");
             if (!manifest.transaction().equals(expectedTransaction)) throw new IllegalArgumentException("archive transaction mismatch");
 
-            Set<String> expectedNames = new HashSet<>();
-            expectedNames.add(MANIFEST_NAME);
-            for (FileRow file : manifest.files()) expectedNames.add("world/" + file.path());
-            if (!names.equals(expectedNames)) throw new IllegalArgumentException("ZIP entries do not exactly match the manifest");
+            // Each expected exact path is unique by the manifest parser. Exact membership plus
+            // central-directory cardinality excludes extra paths and duplicate ZIP entries without
+            // allocating another full inventory. Check the complete table before inflating files.
+            if (zip.size() != 1L + manifest.files().size()) throw new IllegalArgumentException("ZIP entries do not exactly match the manifest");
             for (FileRow file : manifest.files()) {
-                ZipEntry entry = zip.getEntry("world/" + file.path());
-                if (entry == null || entry.getSize() != file.size()) {
-                    throw new IllegalArgumentException("ZIP size mismatch for " + file.path());
-                }
+                ZipEntry entry = exactEntry(zip, "world/" + file.path());
+                if (entry == null) throw new IllegalArgumentException("ZIP entry is missing: " + file.path());
+                if (entry.getSize() != file.size()) throw new IllegalArgumentException("ZIP size mismatch for " + file.path());
+            }
+            for (FileRow file : manifest.files()) {
+                ZipEntry entry = exactEntry(zip, "world/" + file.path());
                 String digest = sha256(zip.getInputStream(entry), file.size(), file.path());
                 if (!digest.equals(file.sha256())) throw new IllegalArgumentException("SHA-256 mismatch for " + file.path());
             }
@@ -194,6 +192,12 @@ public final class PrestigeArchiveVerifier {
         System.out.println("ok - prestige archive v1 verified files=" + manifest.files().size()
                 + " sha256=" + sha256(Files.newInputStream(archive), size, archive.toString())
                 + " lineage=" + expectedLineage + " transaction=" + expectedTransaction);
+    }
+
+    private static ZipEntry exactEntry(ZipFile zip, String name) {
+        ZipEntry entry = zip.getEntry(name);
+        // ZipFile can match a directory with an implicit trailing slash.
+        return entry != null && !entry.isDirectory() && entry.getName().equals(name) ? entry : null;
     }
 
     static void validateManifest(byte[] raw) {
@@ -229,6 +233,20 @@ public final class PrestigeArchiveVerifier {
             files.add(new FileRow(path, size, parts[3]));
         }
         if (lines.hasNext()) throw new IllegalArgumentException("manifest file_count does not match rows");
+        for (int index = 0; index < files.size(); index++) {
+            String path = files.get(index).path();
+            String prefix = path + "/";
+            int low = index + 1, high = files.size();
+            // A sibling like a.dat can sort between file a and its descendants a/child.
+            while (low < high) {
+                int mid = low + ((high - low) >>> 1);
+                if (files.get(mid).path().compareTo(prefix) < 0) low = mid + 1;
+                else high = mid;
+            }
+            if (low < files.size() && files.get(low).path().startsWith(prefix)) {
+                throw new IllegalArgumentException("archive path is both a file and a parent: " + path);
+            }
+        }
         if (files.stream().noneMatch(file -> file.path().equals("level.dat"))) {
             throw new IllegalArgumentException("archive manifest lacks level.dat");
         }
@@ -276,7 +294,9 @@ public final class PrestigeArchiveVerifier {
 
     private static void validateRelativePath(String path) {
         if (path.isBlank() || path.startsWith("/") || path.contains("\\") || path.contains("\n")
-                || path.contains("\r") || path.contains("\t")) throw new IllegalArgumentException("unsafe archive path: " + path);
+                || path.contains("\r") || path.contains("\t") || path.indexOf(0) >= 0) {
+            throw new IllegalArgumentException("unsafe archive path: " + path);
+        }
         for (String segment : path.split("/", -1)) {
             if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
                 throw new IllegalArgumentException("unsafe archive path segment: " + path);

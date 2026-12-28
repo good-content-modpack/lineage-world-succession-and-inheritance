@@ -37,6 +37,22 @@ class PrestigeContractsTest {
         assertTrue(Files.notExists(resetPath.resolveSibling("reset-request-v5.tsv.partial")));
     }
 
+    @Test void terminalGenerationCannotPublishOrReadResetButLastValidBaseRoundTrips() throws Exception {
+        Path path = temp.resolve("reset-request-v5.tsv");
+        var biomes = List.of("minecraft:plains");
+        var last = new PrestigeContracts.Reset("lineage-abc", Long.MAX_VALUE - 1, "transaction-abc", "world", 1L, biomes);
+        var exhausted = new PrestigeContracts.Reset("lineage-abc", Long.MAX_VALUE, "transaction-abc", "world", 1L, biomes);
+        PrestigeContracts.writeReset(path, last);
+        assertEquals(last, PrestigeContracts.readReset(path));
+        byte[] good = Files.readAllBytes(path);
+        assertThrows(IllegalArgumentException.class, () -> PrestigeContracts.writeReset(path, exhausted));
+        assertArrayEquals(good, Files.readAllBytes(path));
+        String impossible = Files.readString(path).replace("base_generation\t" + (Long.MAX_VALUE - 1), "base_generation\t" + Long.MAX_VALUE);
+        Files.writeString(path, impossible);
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> PrestigeContracts.readReset(path)).getMessage().contains("exhausted"));
+        assertEquals(impossible, Files.readString(path));
+    }
+
     @Test void failedPublicationLeavesOnlyPreexistingFilesAndCanRetry() throws Exception {
         Path target = temp.resolve("lineage-v5.tsv");
         Files.createDirectory(target);

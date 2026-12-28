@@ -22,6 +22,28 @@ final class PrestigePerksTest {
     private static final Set<String> CLASS_IDS = Set.of("wayfinder", "field_cook", "rail_scout",
             "flood_runner", "market_runner", "trail_wrangler");
 
+    @Test void exhaustedGenerationRejectsAProspectiveDraftWithoutTouchingActiveState(@org.junit.jupiter.api.io.TempDir java.nio.file.Path root) throws Exception {
+        var saved = root.resolve("perks-v2.tsv");
+        var path = root.resolve("draft.tsv");
+        var terminal = new PrestigeContracts.Lineage("lineage-test", Long.MAX_VALUE, Long.MAX_VALUE);
+        java.nio.file.Files.writeString(saved, "existing active authority");
+        assertTrue(assertThrows(PrestigeService.RejectedArgument.class, () -> PrestigePerks.draft(path, saved, terminal))
+                .getMessage().contains("exhausted"));
+        assertTrue(java.nio.file.Files.notExists(path));
+        assertEquals("existing active authority", java.nio.file.Files.readString(saved));
+    }
+
+    @Test void readingPerkSetCannotChangePaidStateOrPolicy() {
+        var source = EnumSet.of(PrestigePerks.Perk.BIOME_SELECTION, PrestigePerks.Perk.CLASS_WAYFINDER);
+        var saved = build(1, source);
+        source.clear();
+        saved.perks().clear();
+        saved.perks().add(PrestigePerks.Perk.CLASS_RAIL_SCOUT);
+        assertTrue(saved.has(PrestigePerks.Perk.BIOME_SELECTION));
+        assertEquals(Set.of("wayfinder"), saved.onboardingPolicy().unlockedClassIds());
+        assertEquals(2, saved.ids().size());
+    }
+
     @Test void onePointPerUpcomingGenerationCapsAtTwelve() {
         assertEquals(1, build(0, EnumSet.noneOf(PrestigePerks.Perk.class)).budget());
         assertEquals(7, build(6, EnumSet.of(PrestigePerks.Perk.BIOME_SELECTION)).budget());

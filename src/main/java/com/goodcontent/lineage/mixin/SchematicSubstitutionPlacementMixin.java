@@ -1,23 +1,45 @@
 package com.goodcontent.lineage.mixin;
+
+import com.goodcontent.lineage.SchematicPlacementEvidence;
 import com.goodcontent.lineage.SchematicSubstitutionFlight;
+import com.goodcontent.lineage.api.event.SchematicSubstitutionEvent;
 import com.simibubi.create.content.schematics.cannon.LaunchedItem;
-import net.minecraft.world.level.Level;
-import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.core.registries.BuiltInRegistries;
-import org.spongepowered.asm.mixin.*;
-import org.spongepowered.asm.mixin.injection.*;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraftforge.common.MinecraftForge;
+import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
+import org.spongepowered.asm.mixin.injection.At;
+import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
-@Mixin(value=LaunchedItem.ForBlockState.class,remap=false)
+
+@Mixin(value = LaunchedItem.ForBlockState.class, remap = false)
 public abstract class SchematicSubstitutionPlacementMixin {
- @Unique private BlockState worldLifecycleManager$before;
- @Inject(method="place",at=@At("HEAD"))private void before(Level level,CallbackInfo ci){var flight=(LaunchedItem.ForBlockState)(Object)this;worldLifecycleManager$before=level.getBlockState(flight.target);}
- @Inject(method="place",at=@At("RETURN"))private void placed(Level world,CallbackInfo ci){
-  if(!(world instanceof ServerLevel level))return;
-  var flight=(LaunchedItem.ForBlockState)(Object)this;var provenance=((SchematicSubstitutionFlight)this).worldLifecycleManager$provenance();
-  if(!provenance.hasUUID("owner")||!provenance.hasUUID("operation")||flight.state.equals(worldLifecycleManager$before)||!flight.state.equals(level.getBlockState(flight.target)))return;
-  if(!BuiltInRegistries.BLOCK.getKey(flight.state.getBlock()).toString().equals(provenance.getString("target")))return;
-  net.minecraftforge.common.MinecraftForge.EVENT_BUS.post(new com.goodcontent.lineage.api.event.SchematicSubstitutionEvent(level,provenance.getUUID("owner"),provenance.getUUID("operation"),flight.target,provenance.getString("source"),provenance.getString("target")));
-  ((SchematicSubstitutionFlight)this).worldLifecycleManager$provenance(new net.minecraft.nbt.CompoundTag());
- }
+    @Unique private BlockState worldLifecycleManager$before;
+
+    @Inject(method = "place", at = @At("HEAD"))
+    private void before(Level world, CallbackInfo ci) {
+        var flight = (LaunchedItem.ForBlockState) (Object) this;
+        worldLifecycleManager$before = world instanceof ServerLevel ? world.getBlockState(flight.target) : null;
+    }
+
+    @Inject(method = "place", at = @At("RETURN"))
+    private void placed(Level world, CallbackInfo ci) {
+        if (!(world instanceof ServerLevel level)) return;
+        var flight = (LaunchedItem.ForBlockState) (Object) this;
+        var provenance = (SchematicSubstitutionFlight) this;
+        var evidence = SchematicPlacementEvidence.read(provenance.worldLifecycleManager$provenance(),
+                BuiltInRegistries.BLOCK.getKey(flight.state.getBlock()));
+        var before = worldLifecycleManager$before;
+        worldLifecycleManager$before = null;
+        if (evidence == null) return;
+        provenance.worldLifecycleManager$provenance(new CompoundTag());
+        var after = level.getBlockState(flight.target);
+        if (!evidence.landed(before != null && !before.equals(after), BuiltInRegistries.BLOCK.getKey(after.getBlock()))) return;
+        MinecraftForge.EVENT_BUS.post(new SchematicSubstitutionEvent(level, evidence.owner(), evidence.operation(),
+                flight.target, evidence.source().toString(), evidence.target().toString()));
+    }
 }

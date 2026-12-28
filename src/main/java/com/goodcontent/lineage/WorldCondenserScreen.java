@@ -14,7 +14,6 @@ import java.util.List;
 
 public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCondenserMenu> {
     private record GraphNode(String id, String label, int column, int virtualY, int width, boolean free) {}
-    private static final int GRAPH_SCROLL_MAX = 360;
     private static final GraphNode[] GRAPH = {
             new GraphNode("schematicannon_start", "Schematicannon Start", 1, 24, 200, false),
             new GraphNode("embark_budget_iv", "Embark Budget IV · 18", 1, 82, 170, false),
@@ -30,11 +29,12 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
             new GraphNode("class_trail_wrangler", "Trail Wrangler", 2, 364, 120, false),
             new GraphNode("biome_selection", "Biome Selection", 1, 424, 180, false)
     };
+    private static final int GRAPH_LAST_TOP = java.util.Arrays.stream(GRAPH).mapToInt(GraphNode::virtualY).max().orElse(0);
     private int seenRevision = -1;
     private int tab;
     private int localIndex;
-    private int publishedIndex;
-    private int perkScroll = GRAPH_SCROLL_MAX;
+    private final SchematicSelector.Published published = new SchematicSelector.Published();
+    private int perkScroll = Integer.MAX_VALUE;
     private List<SchematicLocalStore.Entry> localSchematics = List.of();
     private String localSchematicError = "";
     private boolean recoveryArmed;
@@ -67,13 +67,19 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
     private void rebuild() {
         clearWidgets();
         seenRevision = PrestigeClientState.revision();
-        var state = PrestigeClientState.state();
+        var state = currentState();
         if (state == null) return;
         if (!state.error().isEmpty()) {
             int width = WorldCondenserLayout.contentWidth(imageWidth);
             int x = leftPos + 10;
-            boolean recoverable = WorldCondenserAccess.canRecover(state.operator(), menu.remote(), state.recovery());
-            Button retry = Button.builder(Component.literal("Retry"), button -> requestCurrentTab())
+            boolean recoverable = WorldCondenserAccess.canRecover(state.operator(), menu.remote(), state.recovery())
+                    && SchematicLibrary.validDigest(state.recoveryToken());
+            Button retry = Button.builder(Component.literal("Retry"), button -> {
+                recoveryArmed = false;
+                PrestigeClientState.clear();
+                rebuild();
+                requestCurrentTab();
+            })
                     .bounds(x, topPos + imageHeight - 28, recoverable ? Math.max(64, width / 3) : width, 20).build();
             addRenderableWidget(retry);
             if (recoverable) {
@@ -81,12 +87,18 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
                 Button recover = Button.builder(Component.literal(recoveryArmed
                                 ? "CONFIRM DISCARD " + subject.toUpperCase(java.util.Locale.ROOT)
                                 : "Discard invalid " + subject), button -> {
-                            if (!recoveryArmed) {
+                            if (state != currentState() || seenRevision != PrestigeClientState.revision()) {
+                                recoveryArmed = false;
+                                rebuild();
+                            } else if (!recoveryArmed) {
                                 recoveryArmed = true;
                                 rebuild();
                             } else {
                                 recoveryArmed = false;
-                                PrestigeNetwork.sendAction(PrestigeNetwork.Action.RECOVER_INVALID, actionPos(), "");
+                                PrestigeNetwork.sendAction(PrestigeNetwork.Action.RECOVER_INVALID, actionPos(), state.recoveryToken());
+                                PrestigeClientState.clear();
+                                rebuild();
+                                requestCurrentTab(); // Ordered after recovery, and never adopts another tab's reply.
                             }
                         }).bounds(x + retry.getWidth() + 6, topPos + imageHeight - 28,
                                 Math.max(1, width - retry.getWidth() - 6), 20).build();
@@ -104,9 +116,10 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
         addRenderableWidget(tabButton("Library", x + tabWidth + 5, tabY, tabWidth, 1));
         addRenderableWidget(tabButton("Class", x + (tabWidth + 5) * 2, tabY, tabWidth, 2));
         Button axioms = Button.builder(Component.literal("Axioms"), button ->
-                com.goodcontent.lineage.worldshaping.WorldAxiomNetwork.refresh())
+                com.goodcontent.lineage.worldshaping.WorldAxiomNetwork.requestOpen())
                 .bounds(x + (tabWidth + 5) * 3, topPos + tabY, tabWidth, 20).build();
-        axioms.setTooltip(Tooltip.create(Component.literal("World Axioms — twenty-four independent successor laws; separate from Class and Embark")));
+        axioms.setTooltip(Tooltip.create(Component.literal("World Axioms — " + com.goodcontent.lineage.worldshaping.AxiomCatalog.nodes().size()
+                + " independent successor laws; separate from Class and Embark")));
         addRenderableWidget(axioms);
         if (tab == 0) rebuildReset(state, x);
         else if (tab == 1) rebuildSchematics(state, x);
@@ -127,16 +140,15 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
         for (int slot = 0; slot < 3; slot++) {
             String label = switch (slot) { case 0 -> "Primary"; case 1 -> "Secondary"; default -> "Tertiary"; };
             String selected = slot < state.selectedBiomes().size() ? state.selectedBiomes().get(slot) : "";
-            boolean enabled = !menu.remote() && state.status().equals("draft")
+            boolean enabled = WorldCondenserAccess.canEditDraft(state.operator(), menu.remote(), state.status())
                     && (slot == 0 || state.selectedBiomes().size() >= slot);
             int buttonWidth = slot == 0 ? width : Math.max(1, width - 70);
             int selectedSlot = slot;
-            Button biome = Button.builder(Component.literal(label + ": " + (selected.isEmpty() ? "none" : shortText(selected, 34))), button -> {
-                int index = selected.isEmpty() ? -1 : state.biomes().indexOf(selected);
-                String next = nextUniqueBiome(state, selectedSlot, index);
-                PrestigeNetwork.sendAction(biomeAction(selectedSlot), actionPos(), next);
-            }).bounds(x, y, buttonWidth, 20).build();
-            biome.active = enabled && !state.biomes().isEmpty();
+            var next = WorldCondenserLayout.nextUnusedBiome(state.biomes(), state.selectedBiomes(), slot);
+            Button biome = Button.builder(Component.literal(label + ": " + (selected.isEmpty() ? "none" : shortText(selected, 34))), button ->
+                    next.ifPresent(choice -> PrestigeNetwork.sendAction(biomeAction(selectedSlot), actionPos(), choice)))
+                    .bounds(x, y, buttonWidth, 20).build();
+            biome.active = enabled && next.isPresent();
             addRenderableWidget(biome);
             if (slot > 0) {
                 Button clear = Button.builder(Component.literal("Clear"), button ->
@@ -152,13 +164,13 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
             Button stage = Button.builder(Component.literal("Stage reset"), button ->
                     PrestigeNetwork.sendAction(PrestigeNetwork.Action.STAGE, actionPos(), ""))
                     .bounds(x, y, actionWidth, 20).build();
-            stage.active = !menu.remote() && state.status().equals("draft")
+            stage.active = WorldCondenserAccess.canEditDraft(state.operator(), menu.remote(), state.status())
                     && !state.selectedBiomes().isEmpty();
             addRenderableWidget(stage);
             Button cancel = Button.builder(Component.literal("Cancel stage"), button ->
                     PrestigeNetwork.sendAction(PrestigeNetwork.Action.CANCEL, actionPos(), ""))
                     .bounds(x + actionWidth + 6, y, actionWidth, 20).build();
-            cancel.active = !menu.remote() && state.status().equals("staged");
+            cancel.active = WorldCondenserAccess.canCommit(state.operator(), menu.remote(), state.status());
             addRenderableWidget(cancel);
             y += rowGap;
             Button commit = Button.builder(Component.literal("COMMIT PERMANENT RESET"), button ->
@@ -178,28 +190,21 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
         };
     }
 
-    private static String nextUniqueBiome(PrestigeNetwork.StatePacket state, int slot, int currentIndex) {
-        for (int offset = 1; offset <= state.biomes().size(); offset++) {
-            String candidate = state.biomes().get(Math.floorMod(currentIndex + offset, state.biomes().size()));
-            boolean usedElsewhere = false;
-            for (int index = 0; index < state.selectedBiomes().size(); index++) {
-                if (index != slot && state.selectedBiomes().get(index).equals(candidate)) { usedElsewhere = true; break; }
-            }
-            if (!usedElsewhere) return candidate;
-        }
-        throw new IllegalStateException("no unused biome preference remains");
-    }
-
     private void rebuildPerks(PrestigeNetwork.StatePacket state, int x) {
         int contentWidth = WorldCondenserLayout.contentWidth(imageWidth);
         int graphTop = WorldCondenserLayout.graphTop(imageWidth, imageHeight);
-        addRenderableWidget(Button.builder(Component.literal("↑"), button -> scrollPerks(-78))
-                .bounds(x + contentWidth - 30, topPos + graphTop, 30, 20).build());
-        addRenderableWidget(Button.builder(Component.literal("↓"), button -> scrollPerks(78))
-                .bounds(x + contentWidth - 30, topPos + graphTop + 24, 30, 20).build());
+        int viewport = WorldCondenserLayout.graphViewport(imageWidth, imageHeight);
+        int maximum = WorldCondenserLayout.maxGraphScroll(GRAPH_LAST_TOP, viewport);
+        int step = WorldCondenserLayout.graphStep(viewport);
+        perkScroll = Math.min(maximum, perkScroll);
+        int arrowWidth = WorldCondenserLayout.GRAPH_ARROW_WIDTH;
+        addRenderableWidget(Button.builder(Component.literal("↑"), button -> scrollPerks(-step))
+                .bounds(x + contentWidth - arrowWidth, topPos + graphTop, arrowWidth, 20).build()).active = perkScroll > 0;
+        addRenderableWidget(Button.builder(Component.literal("↓"), button -> scrollPerks(step))
+                .bounds(x + contentWidth - arrowWidth, topPos + graphTop + 24, arrowWidth, 20).build()).active = perkScroll < maximum;
         for (GraphNode node : GRAPH) {
             int y = topPos + graphTop + node.virtualY() - perkScroll;
-            if (y < topPos + graphTop - 4 || y + 30 > graphBottom()) continue;
+            if (!WorldCondenserLayout.graphVisible(node.virtualY(), perkScroll, viewport)) continue;
             int bx = graphX(x, node);
             if (node.free()) addFreeNode(state, node, bx, y);
             else addPerkButton(state, node.id(), node.label(), bx, y, graphNodeWidth(node));
@@ -207,13 +212,14 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
     }
 
     private int graphX(int x, GraphNode node) {
-        int contentWidth = WorldCondenserLayout.contentWidth(imageWidth);
+        int graphWidth = WorldCondenserLayout.graphWidth(WorldCondenserLayout.contentWidth(imageWidth));
         int nodeWidth = graphNodeWidth(node);
-        return x + WorldCondenserLayout.graphNodeX(contentWidth, node.column(), nodeWidth);
+        return x + WorldCondenserLayout.graphNodeX(graphWidth, node.column(), nodeWidth);
     }
 
     private int graphNodeWidth(GraphNode node) {
-        return WorldCondenserLayout.graphNodeWidth(WorldCondenserLayout.contentWidth(imageWidth), node.column(), node.width());
+        int graphWidth = WorldCondenserLayout.graphWidth(WorldCondenserLayout.contentWidth(imageWidth));
+        return WorldCondenserLayout.graphNodeWidth(graphWidth, node.column(), node.width());
     }
 
     private void addFreeNode(PrestigeNetwork.StatePacket state, GraphNode node, int x, int y) {
@@ -260,7 +266,8 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
     }
 
     private void scrollPerks(int amount) {
-        perkScroll = Math.max(0, Math.min(GRAPH_SCROLL_MAX, perkScroll + amount));
+        int maximum = WorldCondenserLayout.maxGraphScroll(GRAPH_LAST_TOP, WorldCondenserLayout.graphViewport(imageWidth, imageHeight));
+        perkScroll = Math.max(0, Math.min(maximum, perkScroll + amount));
         rebuild();
     }
 
@@ -303,40 +310,60 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
                 : "Permission level 4 required.")));
         addRenderableWidget(publish);
         y += 30;
-        publishedIndex = SchematicSelector.clamp(publishedIndex, state.published().size());
-        String published = state.published().isEmpty() ? "Library empty" : (publishedIndex + 1) + "/" + state.published().size()
-                + "  " + state.published().get(publishedIndex).author() + "/" + state.published().get(publishedIndex).name();
-        Button library = Button.builder(Component.literal(shortText(published, 34)), button -> {})
+        List<String> publishedIds = state.published().stream().map(PrestigeNetwork.ClientEntry::id).toList();
+        int publishedIndex = published.resolve(publishedIds);
+        var selectedEntry = publishedIndex < 0 ? null : state.published().get(publishedIndex);
+        String label = state.published().isEmpty() ? "Library empty" : selectedEntry == null ? "Choose a published schematic"
+                : (publishedIndex + 1) + "/" + state.published().size() + "  " + selectedEntry.author() + "/" + selectedEntry.name();
+        Button library = Button.builder(Component.literal(shortText(label, 34)), button -> {})
                 .bounds(x, y, selectWidth, 20).build();
         library.active = false;
-        if (state.published().isEmpty()) library.setTooltip(Tooltip.create(Component.literal(
+        if (selectedEntry != null) library.setTooltip(Tooltip.create(Component.literal(label)));
+        else if (state.published().isEmpty()) library.setTooltip(Tooltip.create(Component.literal(
                 "No lineage schematics have been published yet.")));
         addRenderableWidget(library);
         Button libraryPrevious = Button.builder(Component.literal("<"), button -> {
-            publishedIndex = SchematicSelector.previous(publishedIndex, state.published().size()); rebuild();
+            published.move(publishedIds, -1); rebuild();
         }).bounds(x + selectWidth + gap, y, arrowWidth, 20).build();
-        libraryPrevious.active = SchematicSelector.canCycle(state.published().size());
+        libraryPrevious.active = !publishedIds.isEmpty() && (selectedEntry == null || SchematicSelector.canCycle(publishedIds.size()));
         addRenderableWidget(libraryPrevious);
         Button libraryNext = Button.builder(Component.literal(">"), button -> {
-            publishedIndex = SchematicSelector.next(publishedIndex, state.published().size()); rebuild();
+            published.move(publishedIds, 1); rebuild();
         }).bounds(x + selectWidth + gap * 2 + arrowWidth, y, arrowWidth, 20).build();
-        libraryNext.active = SchematicSelector.canCycle(state.published().size());
+        libraryNext.active = libraryPrevious.active;
         addRenderableWidget(libraryNext);
-        Button download = Button.builder(Component.literal("Download"), button -> PrestigeNetwork.sendAction(
-                        PrestigeNetwork.Action.DOWNLOAD, actionPos(), state.published().get(publishedIndex).id()))
-                .bounds(x + contentWidth - actionWidth, y, actionWidth, 20).build();
-        download.active = !state.published().isEmpty();
+        Button download = Button.builder(Component.literal("Download"), button -> {
+            if (currentPublished(selectedEntry, false)) PrestigeClientState.requestDownload(actionPos(), selectedEntry);
+        }).bounds(x + contentWidth - actionWidth, y, actionWidth, 20).build();
+        download.active = selectedEntry != null;
         addRenderableWidget(download);
         y += 30;
         addRenderableWidget(Button.builder(Component.literal("Refresh local"), button -> refreshLocalSchematics(true))
                 .bounds(x, y, Math.min(110, contentWidth), 20).build());
-        if (state.operator() && !state.published().isEmpty()) {
-            addRenderableWidget(Button.builder(Component.literal("Remove selected entry"), button ->
-                    PrestigeNetwork.sendAction(PrestigeNetwork.Action.REMOVE, actionPos(), state.published().get(publishedIndex).id()))
-                    .bounds(x + 120, y, Math.min(180, Math.max(1, contentWidth - 120)), 20).build());
+        if (state.operator() && selectedEntry != null) {
+            addRenderableWidget(Button.builder(Component.literal("Remove selected entry"), button -> {
+                if (currentPublished(selectedEntry, true)) {
+                    PrestigeNetwork.sendAction(PrestigeNetwork.Action.REMOVE, actionPos(), selectedEntry.id());
+                }
+            }).bounds(x + 120, y, Math.min(180, Math.max(1, contentWidth - 120)), 20).build());
         }
         addRenderableWidget(Button.builder(Component.literal("Back to configure"), button -> switchTab(0))
                 .bounds(x, topPos + imageHeight - 28, Math.min(170, contentWidth), 20).build());
+    }
+
+    private PrestigeNetwork.StatePacket currentState() {
+        var state = PrestigeClientState.state();
+        return state != null && acceptsState(state) ? state : null;
+    }
+
+    boolean acceptsState(PrestigeNetwork.StatePacket state) {
+        var view = tab == 0 ? PrestigeNetwork.ViewKind.RESET : tab == 1 ? PrestigeNetwork.ViewKind.SCHEMATICS : PrestigeNetwork.ViewKind.PERKS;
+        return state.matches(menu.containerId, menu.pos(), view);
+    }
+
+    private boolean currentPublished(PrestigeNetwork.ClientEntry entry, boolean operatorRequired) {
+        var current = currentState();
+        return entry != null && current != null && (!operatorRequired || current.operator()) && current.published().contains(entry);
     }
 
     private static String shortText(String value, int max) {
@@ -438,7 +465,7 @@ public final class WorldCondenserScreen extends AbstractContainerScreen<WorldCon
 
     @Override protected void renderLabels(GuiGraphics graphics, int mouseX, int mouseY) {
         graphics.drawString(font, title, 10, 10, 0xffe6c6ff, false);
-        var state = PrestigeClientState.state();
+        var state = currentState();
         if (state == null) {
             graphics.drawString(font, "Loading lineage state…", 10, 25, 0xffaaaaaa, false);
             return;

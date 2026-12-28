@@ -14,7 +14,19 @@ public final class AxiomLayout {
     public record NodePlace(int index, Rect bounds) {}
     public record Layout(Rect frame, Rect map, Rect detail, boolean radial, boolean stacked, List<NodePlace> nodes) {}
     public record LabelPlace(int index, Rect bounds) {}
+    public record InspectorText(Rect body, boolean scrollHeader) {}
     private AxiomLayout() {}
+
+    static InspectorText inspectorText(Layout layout, int labelLines, boolean hasTools) {
+        Rect detail = layout.detail();
+        int bottom = detail.bottom() - (hasTools ? 60 : 36);
+        int normalTop = detail.y() + 13 + (layout.stacked() ? 0 : 25) + labelLines * 11 + 23;
+        boolean compact = bottom - normalTop < 22;
+        int top = compact ? detail.y() + 8 : normalTop;
+        return new InspectorText(new Rect(detail.x() + 8, top, detail.width() - 16, Math.max(0, bottom - top)), compact);
+    }
+
+    static Rect statusRow(Layout layout) { return new Rect(layout.frame().x() + 13, 46, layout.frame().width() - 26, 10); }
 
     /** Full-name labels: angle-aware preferred positions, then bounded collision-free vertical packing. */
     public static List<LabelPlace> labels(Layout layout, int[] widths, int textHeight) {

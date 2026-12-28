@@ -69,6 +69,12 @@ public final class PrestigeActivePerksContract {
      * A failed partial publication is retained; callers must abandon that attempt.
      */
     public static void writeNeutral(Path path, PrestigeContracts.Lineage lineage) throws IOException {
+        writeNeutral(path, lineage, PrestigeActivePerksContract::forceDirectory);
+    }
+
+    @FunctionalInterface interface DirectoryForce { void force(Path parent) throws IOException; }
+
+    static void writeNeutral(Path path, PrestigeContracts.Lineage lineage, DirectoryForce directory) throws IOException {
         PrestigeContracts.validateId("lineage ID", lineage.lineageId());
         if (lineage.totalPrestiges() < 0 || lineage.generation() < 0
                 || lineage.generation() != lineage.totalPrestiges()) {
@@ -82,6 +88,8 @@ public final class PrestigeActivePerksContract {
         Path parent = target.getParent();
         if (parent == null || !Files.isDirectory(parent, LinkOption.NOFOLLOW_LINKS)) throw new IOException("contract parent must already exist");
         if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) throw new FileAlreadyExistsException(target.toString());
+        // Some filesystem providers cannot force directories. Refuse before creating either name.
+        directory.force(parent);
         byte[] bytes = (ACTIVE_MAGIC + "\nlineage\t" + lineage.lineageId()
                 + "\ngeneration\t" + lineage.generation() + "\nperks\t-\n").getBytes(StandardCharsets.UTF_8);
         Path partial = target.resolveSibling(target.getFileName() + "." + UUID.randomUUID() + ".partial");
@@ -93,9 +101,9 @@ public final class PrestigeActivePerksContract {
         // Atomic CREATE semantics, unlike ATOMIC_MOVE which can replace a target.
         // Both names are on the same filesystem; the parent remains caller-owned.
         Files.createLink(target, partial);
-        forceDirectory(parent);
+        directory.force(parent);
         Files.delete(partial);
-        forceDirectory(parent);
+        directory.force(parent);
     }
 
     private static void forceDirectory(Path parent) throws IOException {

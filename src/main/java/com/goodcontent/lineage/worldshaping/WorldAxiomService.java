@@ -100,18 +100,34 @@ public final class WorldAxiomService {
     private static CompoundTag allConfiguration(AxiomContracts.Build build) {
         CompoundTag result = new CompoundTag(); build.selected().forEach(id -> result.put(id, configuration(build, id))); return result;
     }
+    private static final Map<MinecraftServer, Long> DRAFT_EPOCHS = new java.util.WeakHashMap<>();
+
+    static long draftEpoch(MinecraftServer server) { return DRAFT_EPOCHS.getOrDefault(server, 0L); }
+
+    private static long nextDraftEpoch(MinecraftServer server) { return Math.incrementExact(draftEpoch(server)); }
+
+    static void requireViewBasis(MinecraftServer server, AxiomView.Basis basis) throws IOException {
+        if (!AxiomRequestOrdering.currentDraft(basis, PrestigeService.lineage(server).generation(), draftEpoch(server))) {
+            throw new IllegalStateException("World-law draft was replaced; refresh before editing");
+        }
+    }
+
     public static AxiomContracts.Build draft(MinecraftServer server) throws IOException {
         PrestigeContracts.Lineage lineage = PrestigeService.lineage(server);
         Path path = control(server, DRAFT);
         AxiomContracts.Build value = PrestigeContracts.regularFileOrAbsent(path) ? AxiomContracts.read(path)
                 : AxiomContracts.empty(lineage.lineageId(), lineage.generation(), PrestigeService.worldName(server));
-        AxiomContracts.identity(value, lineage.lineageId(), lineage.generation(), PrestigeService.worldName(server));
-        if (!value.phase().equals("draft")) throw new IllegalStateException("World-law draft phase mismatch");
+        validateDraft(value, lineage, PrestigeService.worldName(server));
         return value;
+    }
+    private static void validateDraft(AxiomContracts.Build value, PrestigeContracts.Lineage lineage, String world) {
+        AxiomContracts.identity(value, lineage.lineageId(), lineage.generation(), world);
+        if (!value.phase().equals("draft")) throw new IllegalStateException("World-law draft phase mismatch");
     }
     public static boolean locked(MinecraftServer server) throws IOException {
         Path control = PrestigeService.control(server);
-        return PrestigeService.committedMarkerPresent(control) || PrestigeContracts.regularFileOrAbsent(control.resolve("staged-request-v5.tsv"));
+        return PrestigeService.committedMarkerPresent(control) || PrestigeContracts.regularFileOrAbsent(control.resolve("staged-request-v5.tsv"))
+                || PrestigeService.hasCommitIntent(server);
     }
     @FunctionalInterface interface DraftSource { AxiomContracts.Build load() throws IOException; }
     static AxiomContracts.Build controlView(Path control, DraftSource draft) throws IOException {
@@ -134,7 +150,8 @@ public final class WorldAxiomService {
             + "\n" + ExplorationEffects.forecast(server);
         boolean physicalOperator = player.hasPermissions(4) && player.containerMenu instanceof WorldCondenserMenu menu && !menu.remote();
         return new AxiomView(value.baseGeneration(), value.revision(), physicalOperator, locked(server), value.selected(), allConfiguration(value), error, summary,
-            active.map(AxiomContracts.Build::selected).orElse(Set.of()), active.map(WorldAxiomService::allConfiguration).orElseGet(CompoundTag::new));
+            active.map(AxiomContracts.Build::selected).orElse(Set.of()), active.map(WorldAxiomService::allConfiguration).orElseGet(CompoundTag::new),
+            draftEpoch(server), 0, player.containerMenu.containerId, true, "");
     }
     public static void requireAccess(ServerPlayer player, boolean mutation) {
         if (!player.server.isDedicatedServer()) throw new IllegalStateException("World Axioms are disabled in integrated servers");
@@ -211,11 +228,56 @@ public final class WorldAxiomService {
     }
     public static void cancel(MinecraftServer server) throws IOException {
         PrestigeService.requireUncommitted(PrestigeService.control(server));
+        if (PrestigeService.hasCommitIntent(server)) throw new IOException("Use /lineage cancel to recover the interrupted prestige transaction");
         Path path = control(server, STAGED);
         if (PrestigeContracts.regularFileOrAbsent(path)) Files.deleteIfExists(path);
     }
     public static void discardDraft(MinecraftServer server) throws IOException {
-        cancel(server); Files.deleteIfExists(control(server, DRAFT));
+        cancel(server);
+        retireDraft(server);
+    }
+
+    /** Called by the combined Prestige discard path after it proves uncommitted draft ownership. */
+    public static void retireDraft(MinecraftServer server) throws IOException {
+        PrestigeService.requireUncommitted(PrestigeService.control(server));
+        Path path = control(server, DRAFT);
+        if (!PrestigeContracts.regularFileOrAbsent(path)) return;
+        long next = nextDraftEpoch(server);
+        Files.delete(path);
+        DRAFT_EPOCHS.put(server, next);
+    }
+
+    static String recoverableDraft(ServerPlayer player) throws IOException {
+        requireAccess(player, true);
+        MinecraftServer server = player.server;
+        if (locked(server) || PrestigeContracts.regularFileOrAbsent(control(server, STAGED))) return "";
+        Path draft = control(server, DRAFT);
+        if (!PrestigeContracts.regularFileOrAbsent(draft)) return "";
+        byte[] bytes;
+        try (var in = Files.newInputStream(draft, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+            bytes = in.readNBytes(AxiomContracts.MAX_BYTES + 1);
+        }
+        if (bytes.length > AxiomContracts.MAX_BYTES) return "";
+        var lineage = PrestigeService.lineage(server);
+        return invalidDraftToken(bytes, lineage, PrestigeService.worldName(server));
+    }
+
+    static String invalidDraftToken(byte[] bytes, PrestigeContracts.Lineage lineage, String world) {
+        try {
+            validateDraft(AxiomContracts.decode(bytes), lineage, world);
+            return "";
+        } catch (PrestigeContracts.UnsupportedControlFormat future) {
+            return "";
+        } catch (IllegalArgumentException | IllegalStateException | ClassCastException invalid) {
+            try { return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes)); }
+            catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+        }
+    }
+
+    static void recoverDraft(ServerPlayer player, String expected) throws IOException {
+        String current = recoverableDraft(player);
+        if (current.isEmpty() || !current.equals(expected)) throw new IllegalStateException("Invalid world-law draft changed; confirm again");
+        retireDraft(player.server);
     }
     public static void commit(MinecraftServer server, String transaction) throws IOException {
         AxiomContracts.write(control(server, RESET), prepareCommit(server, transaction));
@@ -239,18 +301,21 @@ public final class WorldAxiomService {
     private static void applyWorld(MinecraftServer server, BlockPos anchor, boolean newSuccessor) throws IOException {
         if (active(server).isEmpty()) return;
         AxiomContracts.Build build = active(server).orElseThrow();
-        AxiomJournal journal = AxiomJournal.open(server);
-        // Always revalidate native receipts and the pinned archive plan: world chunks and
-        // separate SavedData files cannot be committed atomically with this JSON journal.
-        journal.prepare("world", "", server.overworld().dimension().location().toString(), anchor);
-        try {
-            WorldPolicies.apply(server.overworld(), anchor, build.transaction(), newSuccessor);
-            if (!server.saveEverything(false, true, true)) throw new IllegalStateException("World-law native save did not complete");
+        Path dataDirectory = server.getWorldPath(net.minecraft.world.level.storage.LevelResource.ROOT).resolve("data");
+        AxiomSavedDataWriter.withReceiptDurability(dataDirectory, () -> {
+            AxiomJournal journal = AxiomJournal.open(server);
+            // Always revalidate native receipts and the pinned archive plan: world chunks and
+            // separate SavedData files cannot be committed atomically with this JSON journal.
+            journal.prepare("world", "", server.overworld().dimension().location().toString(), anchor);
+            try {
+                WorldPolicies.apply(server.overworld(), anchor, build.transaction(), newSuccessor);
+                if (!server.saveEverything(false, true, true)) throw new IllegalStateException("World-law native save did not complete");
+            } catch (RuntimeException error) {
+                AxiomSavedDataWriter.recoverNativeSave(error, () -> server.saveEverything(false, true, true));
+                throw error;
+            }
             journal.complete("world");
-        } catch (RuntimeException error) {
-            server.saveEverything(false, true, true);
-            throw error;
-        }
+        });
     }
     public static void claim(ServerPlayer player, String id, CompoundTag request) throws IOException {
         requireAccess(player, true);

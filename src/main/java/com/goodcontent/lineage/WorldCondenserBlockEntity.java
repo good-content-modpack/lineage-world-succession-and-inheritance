@@ -6,6 +6,7 @@ import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.game.ClientGamePacketListener;
 import net.minecraft.network.protocol.game.ClientboundBlockEntityDataPacket;
 import net.minecraft.network.chat.Component;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.MenuProvider;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.entity.player.Player;
@@ -25,13 +26,12 @@ public final class WorldCondenserBlockEntity extends BlockEntity implements Menu
     void setPouring(boolean value) {
         if (pouring == value) return;
         pouring = value;
-        setChanged();
         if (level != null) level.sendBlockUpdated(worldPosition, getBlockState(), getBlockState(), 2);
     }
 
-    @Override protected void saveAdditional(CompoundTag tag) {
-        super.saveAdditional(tag);
-        tag.putBoolean("Pouring", pouring);
+    @Override public void onLoad() {
+        super.onLoad();
+        if (level instanceof ServerLevel serverLevel) setPouring(CondenserStageVisual.pouring(serverLevel, worldPosition));
     }
 
     @Override public void load(CompoundTag tag) {
@@ -39,7 +39,11 @@ public final class WorldCondenserBlockEntity extends BlockEntity implements Menu
         pouring = tag.getBoolean("Pouring");
     }
 
-    @Override public CompoundTag getUpdateTag() { return saveWithoutMetadata(); }
+    @Override public CompoundTag getUpdateTag() {
+        CompoundTag tag = saveWithoutMetadata();
+        tag.putBoolean("Pouring", level instanceof ServerLevel serverLevel && CondenserStageVisual.pouring(serverLevel, worldPosition));
+        return tag;
+    }
 
     @Override public Packet<ClientGamePacketListener> getUpdatePacket() {
         return ClientboundBlockEntityDataPacket.create(this);

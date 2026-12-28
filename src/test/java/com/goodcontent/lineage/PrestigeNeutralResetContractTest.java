@@ -1,6 +1,7 @@
 package com.goodcontent.lineage;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
@@ -10,10 +11,11 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Pure fixture contract tests; not a source-world restart or a native paid-perk pass. */
 class PrestigeNeutralResetContractTest {
+    @TempDir Path lab;
     private record Inputs(Path dir, Path lineage, Path reset, Path active, Path target) {}
 
     private Inputs inputs(String id, long generation) throws Exception {
-        Path dir = Files.createTempDirectory(Path.of("/home/dev/.tmp"), "axiom-neutral-reset-" + id + "-");
+        Path dir = Files.createDirectory(lab.resolve(id));
         Path lineage = dir.resolve("lineage-v5.tsv"), reset = dir.resolve("reset-request-v5.tsv");
         Path active = dir.resolve("perks-v2.tsv"), target = dir.resolve("reset-perks-v2.tsv");
         var record = new PrestigeContracts.Lineage("lineage-fixture-" + id, generation, generation);
@@ -40,7 +42,21 @@ class PrestigeNeutralResetContractTest {
                 + "target_generation\t24\ntransaction\ttransaction-fixture-valid\nperks\t-\n"
                 + "biome_1\tminecraft:plains\nbiome_2\t-\nbiome_3\t-\n", Files.readString(in.target()));
         assertEquals(1, ((Number) Files.getAttribute(in.target(), "unix:nlink")).intValue());
-        assertEquals(List.of(), Files.list(in.dir()).filter(p -> p.getFileName().toString().endsWith(".partial")).toList());
+        try (var paths = Files.list(in.dir())) {
+            assertEquals(List.of(), paths.filter(p -> p.getFileName().toString().endsWith(".partial")).toList());
+        }
+    }
+
+    @Test void interruptedAttemptCannotPublishAgainAndKeepsPriorEvidence() throws Exception {
+        for (boolean oldNaming : List.of(false, true)) {
+            Inputs in = inputs(oldNaming ? "previous" : "interrupted", 23);
+            String suffix = oldNaming ? "." + java.util.UUID.randomUUID() + ".partial" : ".partial";
+            Path partial = in.target().resolveSibling(in.target().getFileName() + suffix);
+            Files.writeString(partial, "interrupted fixture bytes");
+            assertThrows(FileAlreadyExistsException.class, () -> write(in));
+            assertFalse(Files.exists(in.target()));
+            assertEquals("interrupted fixture bytes", Files.readString(partial));
+        }
     }
 
     @Test void rejectsWrongSyntheticGenerationBeforePublication() throws Exception {
@@ -82,11 +98,11 @@ class PrestigeNeutralResetContractTest {
     @Test void symlinkTargetAndParentAreNeverPublished() throws Exception {
         Inputs in = inputs("symlink", 23);
         Path sentinel = in.dir().resolve("sentinel"); Files.writeString(sentinel, "untouched");
-        Files.createSymbolicLink(in.target(), sentinel);
+        FixtureLinks.create(in.target(), sentinel);
         assertThrows(java.io.IOException.class, () -> write(in));
         assertEquals("untouched", Files.readString(sentinel));
         Files.delete(in.target());
-        Path link = in.dir().resolve("linked"); Files.createSymbolicLink(link, in.dir());
+        Path link = in.dir().resolve("linked"); FixtureLinks.create(link, in.dir());
         assertThrows(java.io.IOException.class, () -> PrestigeNeutralResetContract.writeNeutral(link.resolve("new.tsv"),
                 in.lineage(), in.reset(), in.active()));
         assertFalse(Files.exists(in.dir().resolve("new.tsv")));

@@ -110,8 +110,11 @@ public final class InheritanceAdapters {
                     boolean found = false;
                     for (int i = 0; i < player.getInventory().getContainerSize(); i++) {
                         ItemStack stack = player.getInventory().getItem(i);
-                        if (!stack.isEmpty() && ("complicated_bees:" + slot).equals(ForgeRegistries.ITEMS.getKey(stack.getItem()).toString())
-                            && payload.getCompound(slot).equals(BeeInheritance.capture(stack))) found = true;
+                        if (!stack.isEmpty() && ("complicated_bees:" + slot).equals(String.valueOf(ForgeRegistries.ITEMS.getKey(stack.getItem())))
+                                && BeeInheritance.matchesGenome(stack.getTag(), payload.getCompound(slot))) {
+                            found = true;
+                            break;
+                        }
                     }
                     require(found, "Nominated " + slot + " genome must still be present");
                 }
@@ -248,7 +251,7 @@ public final class InheritanceAdapters {
 
     private static Entity lookedAt(ServerPlayer player) {
         Vec3 start = player.getEyePosition();
-        Vec3 end = player.pick(6, 0, false).getLocation();
+        Vec3 end = player.pick(6, 1, false).getLocation();
         Entity closest = null;
         double distance = start.distanceToSqr(end);
         for (Entity entity : player.serverLevel().getEntities(player, player.getBoundingBox().expandTowards(end.subtract(start)).inflate(1), e -> e.isAlive() && e.isPickable() && !e.isSpectator())) {

@@ -79,27 +79,36 @@ public final class InheritanceReproductionNativeGameTests {
             check(!Arrays.equals(femaleSource.getGenes().getAutosomalGenes(), maleSource.getGenes().getAutosomalGenes()), "Distinct native parent genomes required");
             femaleSource.moveTo(a.anchor.getX() + .5, a.anchor.getY(), a.anchor.getZ() + .5);
             maleSource.moveTo(a.anchor.getX() + 2.5, a.anchor.getY(), a.anchor.getZ() + .5);
+            a.owned.add(femaleSource); a.owned.add(maleSource);
             check(a.level.addFreshEntity(femaleSource) && a.level.addFreshEntity(maleSource), "Native source admission");
             CompoundTag payload = nominate(a.actor, femaleSource, null);
             payload = nominate(a.actor, maleSource, payload);
             InheritanceAdapters.revalidateSources(a.actor, "ark", payload);
             a.write("nominated-pair.snbt", payload.toString());
             femaleSource.discard(); maleSource.discard();
-            InheritanceAdapters.apply(a.level, a.anchor, "ark", payload, a.transaction);
-            EnhancedCow mother = (EnhancedCow) a.level.getEntity(InheritanceAdapters.restoredUuid(a.transaction, "ark", "first"));
-            EnhancedCow father = (EnhancedCow) a.level.getEntity(InheritanceAdapters.restoredUuid(a.transaction, "ark", "second"));
+            UUID motherId = InheritanceAdapters.restoredUuid(a.transaction, "ark", "first");
+            UUID fatherId = InheritanceAdapters.restoredUuid(a.transaction, "ark", "second");
+            check(a.level.getEntity(motherId) == null && a.level.getEntity(fatherId) == null, "Restore identities must be fixture-owned");
+            try { InheritanceAdapters.apply(a.level, a.anchor, "ark", payload, a.transaction); }
+            finally {
+                a.owned.add(a.level.getEntity(motherId));
+                a.owned.add(a.level.getEntity(fatherId));
+            }
+            EnhancedCow mother = (EnhancedCow) a.level.getEntity(motherId);
+            EnhancedCow father = (EnhancedCow) a.level.getEntity(fatherId);
             check(mother != null && father != null && !mother.isNoAi() && !father.isNoAi(), "Restored adults must retain actual AI");
             CompoundTag first = payload.getCompound("first"), second = payload.getCompound("second");
             check(CattleInheritance.matches(mother, first) && CattleInheritance.matches(father, second), "Restored nomination genomes intact");
             check(!nativeCow(mother).getBoolean("Pregnant") && nativeCow(mother).getInt("Gestation") == 0, "No initial pregnancy/progress injected");
             a.snapshots.put("mother", () -> nativeCow(mother));
             a.snapshots.put("father", () -> nativeCow(father));
+            a.trackBirths(mother);
             feed(a, mother); feed(a, father);
             check(mother.isInLove() && father.isInLove(), "Ordinary native feeding must put both restored adults in love");
             a.event("NATIVE_FEED_IN_LOVE mother=" + mother.getUUID() + " father=" + father.getUUID());
             long[] fertilizedAt = {-1};
             int[] firstGestation = {-1};
-            a.poll(() -> {
+            a.schedule(() -> {
                 check(mother.isAlive() && father.isAlive(), "Parents must survive naturally");
                 check(CattleInheritance.matches(mother, first) && CattleInheritance.matches(father, second), "Parent genomes changed during reproduction");
                 CompoundTag state = nativeCow(mother);
@@ -175,7 +184,7 @@ public final class InheritanceReproductionNativeGameTests {
             a.snapshots.put("apiary", hive::saveWithoutMetadata);
             boolean[] queenSeen = {false};
             float[] maxAge = {0};
-            a.poll(() -> {
+            a.schedule(() -> {
                 check(a.level.getBlockEntity(hivePos) == hive, "Apiary must remain native and loaded");
                 ItemStack queen = hive.getBeeItems().getStackInSlot(0);
                 if (queen.is(ItemsRegistration.QUEEN.get())) {
@@ -286,6 +295,9 @@ public final class InheritanceReproductionNativeGameTests {
         final int deadline;
         final Map<BlockPos, BlockState> original = new LinkedHashMap<>();
         final Map<String, Supplier<CompoundTag>> snapshots = new LinkedHashMap<>();
+        final com.goodcontent.lineage.feasibility.FixtureOwnedEntities<Entity> owned = new com.goodcontent.lineage.feasibility.FixtureOwnedEntities<>();
+        java.util.function.Consumer<net.minecraftforge.event.entity.EntityJoinLevelEvent> births;
+        java.util.function.Consumer<net.minecraftforge.event.server.ServerStoppingEvent> stop;
         boolean finished;
 
         Arena(GameTestHelper h, String name, int deadline) {
@@ -301,6 +313,13 @@ public final class InheritanceReproductionNativeGameTests {
                 original.put(p.immutable(), level.getBlockState(p));
             }
             event("START nativeGameTime=" + level.getGameTime() + " nativeDayTime=" + level.getDayTime());
+            stop = event -> {
+                if (!finished && event.getServer() == level.getServer()) {
+                    try { finish("INTERRUPTED"); }
+                    catch (RuntimeException error) { com.mojang.logging.LogUtils.getLogger().error("Interrupted reproduction fixture cleanup failed", error); }
+                }
+            };
+            net.minecraftforge.common.MinecraftForge.EVENT_BUS.addListener(stop);
         }
 
         void buildPen() {
@@ -313,41 +332,76 @@ public final class InheritanceReproductionNativeGameTests {
             }
         }
 
-        List<EnhancedCow> cows() { return level.getEntitiesOfClass(EnhancedCow.class, bounds); }
+        void trackBirths(EnhancedCow mother) {
+            String maternalId = mother.getUUID().toString();
+            births = event -> {
+                if (!finished && event.getLevel() == level && event.getEntity() instanceof EnhancedCow child && child.isBaby()
+                        && maternalId.equals(nativeCow(child).getString("MotherUUID"))) owned.add(child);
+            };
+            net.minecraftforge.common.MinecraftForge.EVENT_BUS.addListener(births);
+        }
 
-        void poll(Observation observation) {
+        List<EnhancedCow> cows() {
+            return owned.snapshot().stream().filter(entity -> entity instanceof EnhancedCow && entity.isAlive())
+                    .map(entity -> (EnhancedCow) entity).toList();
+        }
+
+        void schedule(Observation observation) { h.runAfterDelay(1, () -> poll(observation)); }
+
+        private void poll(Observation observation) {
             if (finished) return;
+            String result;
             try {
-                String result = observation.tick();
-                if (result != null) { finish(result); h.succeed(); return; }
-                check(h.getTick() < deadline, "Natural lifecycle deadline reached: " + deadline + " ticks; inspect retained native snapshots");
-                h.runAfterDelay(1, () -> poll(observation));
-            } catch (Throwable failure) { fail(failure); }
+                result = observation.tick();
+                if (result == null) {
+                    check(h.getTick() < deadline, "Natural lifecycle deadline reached: " + deadline + " ticks; inspect retained native snapshots");
+                    schedule(observation);
+                    return;
+                }
+            } catch (Throwable failure) { fail(failure); return; }
+            try { finish(result); }
+            catch (Throwable failure) { reportFailure(failure); return; }
+            h.succeed();
         }
 
         void fail(Throwable failure) {
-            if (finished) throw new IllegalStateException("Fixture already completed", failure);
-            String message = failure.getClass().getName() + ": " + failure.getMessage();
-            try { event("FAIL " + message); finish("FAIL\n" + message); }
-            catch (Throwable cleanup) { failure.addSuppressed(cleanup); }
-            h.fail(message + "; evidence=" + evidence);
+            if (!finished) {
+                try { event("FAIL " + failure); }
+                catch (Throwable logging) { failure.addSuppressed(logging); }
+                try { finish("FAIL\n" + failure); }
+                catch (Throwable cleanup) { failure.addSuppressed(cleanup); }
+            }
+            reportFailure(failure);
+        }
+
+        private void reportFailure(Throwable failure) {
+            h.fail(failure + "; evidence=" + evidence + "; secondary=" + Arrays.toString(failure.getSuppressed()));
         }
 
         void finish(String result) {
-            for (var entry : snapshots.entrySet()) write(entry.getKey() + "-before-cleanup.snbt", entry.getValue().get().toString());
-            write("status.txt", result + "\nRESTORE_PENDING\n");
+            finished = true;
+            var bus = net.minecraftforge.common.MinecraftForge.EVENT_BUS;
+            var restore = new com.goodcontent.lineage.feasibility.FixtureRestoration();
             try {
-                for (Entity entity : level.getEntities((Entity) null, bounds, e -> !(e instanceof net.minecraft.world.entity.player.Player))) entity.discard();
-                for (BlockPos p : original.keySet()) level.removeBlockEntity(p); // Prevent apiary inventory drops during restoration.
-                for (var entry : original.entrySet()) level.setBlock(entry.getKey(), entry.getValue(), 18);
-                for (var entry : original.entrySet()) check(level.getBlockState(entry.getKey()).equals(entry.getValue()), "Arena restoration mismatch");
-                actor.getInventory().clearContent(); actor.discard();
-                finished = true;
-                write("status.txt", result + "\nRESTORED\n");
-            } catch (Throwable failure) {
-                finished = true;
-                write("status.txt", "RESTORE_FAIL\n" + failure + "\noriginalResult=" + result + "\n");
-                throw failure;
+                for (var entry : snapshots.entrySet()) restore.attempt("capture " + entry.getKey(),
+                        () -> write(entry.getKey() + "-before-cleanup.snbt", entry.getValue().get().toString()));
+                restore.attempt("publish pending cleanup", () -> write("status.txt", result + "\nRESTORE_PENDING\n"));
+            } finally {
+                restore.attempt("remove birth listener", () -> { if (births != null) bus.unregister(births); });
+                restore.attempt("remove shutdown listener", () -> { if (stop != null) bus.unregister(stop); });
+                for (Entity entity : owned.snapshot()) restore.attempt("discard owned animal " + entity.getUUID(), entity::discard);
+                for (BlockPos p : original.keySet()) restore.attempt("remove fixture block entity " + p, () -> level.removeBlockEntity(p));
+                for (var entry : original.entrySet()) restore.attempt("restore arena block " + entry.getKey(), () -> {
+                    level.setBlock(entry.getKey(), entry.getValue(), 18);
+                    check(level.getBlockState(entry.getKey()).equals(entry.getValue()), "Arena restoration mismatch");
+                });
+                restore.attempt("empty fixture inventory", () -> actor.getInventory().clearContent());
+                restore.attempt("discard fake actor", actor::discard);
+            }
+            if (restore.clean()) write("status.txt", result + "\nRESTORED\n");
+            else {
+                restore.attempt("publish final failure evidence", () -> write("status.txt", "RESTORE_FAIL\n" + restore.failure() + "\noriginalResult=" + result + "\n"));
+                throw new IllegalStateException("Reproduction fixture restoration/evidence failed", restore.failure());
             }
         }
 

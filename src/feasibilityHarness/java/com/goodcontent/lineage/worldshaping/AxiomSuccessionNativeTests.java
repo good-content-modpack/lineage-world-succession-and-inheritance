@@ -395,6 +395,10 @@ public final class AxiomSuccessionNativeTests {
             c.helper.runAfterDelay(1, () -> {
                 try {
                     check(++ticks < 1000, "Bounded real-tick restart entity loading");
+                    // Renew only this observation's tickets while bounded work is still pending.
+                    if (ticks % 100 == 0) for (ChunkPos chunk : new LinkedHashSet<>(chunks)) {
+                        c.level.getChunkSource().addRegionTicket(ticket, chunk, 0, owner);
+                    }
                     if (futures.stream().anyMatch(f -> !f.isDone())) { poll(); return; }
                     for (var future : futures) future.join(); // completed-only; never blocks server tick
                     for (ChunkPos chunk : chunks) {
@@ -546,7 +550,9 @@ public final class AxiomSuccessionNativeTests {
             for (var property : state.getProperties()) if (property instanceof net.minecraft.world.level.block.state.properties.BooleanProperty bool && bool.getName().equals("bound")) state = state.setValue(bool, false);
             // Give the genuine unbound Font a solid foundation so native block
             // physics cannot remove this owned fixture during player movement.
-            check(level.setBlock(condenser.below(3), Blocks.STONE.defaultBlockState(), 3), "Font foundation placed");
+            BlockPos foundation = condenser.below(3);
+            level.setBlock(foundation, Blocks.STONE.defaultBlockState(), 3);
+            check(level.getBlockState(foundation).equals(Blocks.STONE.defaultBlockState()), "Font foundation present");
             level.setBlock(condenser.below(2), state, 3); level.setBlock(condenser.below(), Blocks.AIR.defaultBlockState(), 3);
             level.setBlock(condenser, PrestigeRegistry.WORLD_CONDENSER_INTERFACE.get().defaultBlockState(), 3);
             check(level.getBlockState(condenser.below(3)).isSolidRender(level, condenser.below(3))
@@ -692,19 +698,29 @@ public final class AxiomSuccessionNativeTests {
             BlockPos archive = BlockPos.of(savedPolicy.getLong("archiveOrigin"));
             check(level.getBlockEntity(archive.offset(0, 1, 2)) instanceof ChestBlockEntity, "Actual saved native communal archive chest");
             ChestBlockEntity chest = (ChestBlockEntity) level.getBlockEntity(archive.offset(0, 1, 2));
-            int books = 0;
-            for (int i = 0; i < chest.getContainerSize(); i++) if (!chest.getItem(i).isEmpty()) {
-                ItemStack stack = chest.getItem(i); check(stack.is(Items.WRITTEN_BOOK) && stack.getCount() == 1, "Only four individual archive books");
-                int number = ++books; ListTag pages = stack.getOrCreateTag().getList("pages", Tag.TAG_STRING);
+            var expectedPlaque = com.goodcontent.lineage.worldshaping.world.ArchiveText.plaqueDisplay(PLAQUE);
+            for (int i = 0; i < 4; i++) {
+                ItemStack stack = chest.getItem(i); check(stack.is(Items.WRITTEN_BOOK) && stack.getCount() == 1, "Exactly one authored archive book per original slot");
+                int number = i + 1; ListTag pages = stack.getOrCreateTag().getList("pages", Tag.TAG_STRING);
                 check(pages.size() == 4, "Actual written book four pages");
                 String[] expected = book(number).split("\n", -1);
                 for (int page = 0; page < 4; page++) check(Component.Serializer.fromJson(pages.getString(page)).getString().equals(expected[page]), "Actual preserved literal page text");
             }
-            check(books == 4, "Exactly four saved archive books");
+            var overflow = chest.getItem(4);
+            if (expectedPlaque.overflowPages().isEmpty()) check(overflow.isEmpty(), "No extra volume for a fully readable plaque");
+            else {
+                check(overflow.is(Items.WRITTEN_BOOK) && overflow.getCount() == 1 && overflow.hasTag()
+                        && overflow.getTag().getString("title").equals("Archive Plaque"), "Exactly one named overflow volume");
+                ListTag pages = overflow.getTag().getList("pages", Tag.TAG_STRING);
+                check(pages.size() == expectedPlaque.overflowPages().size(), "Exact plaque overflow page count");
+                for (int page = 0; page < pages.size(); page++) check(Component.Serializer.fromJson(pages.getString(page)).getString()
+                        .equals(expectedPlaque.overflowPages().get(page)), "Full preserved plaque overflow page");
+            }
+            for (int i = 5; i < chest.getContainerSize(); i++) check(chest.getItem(i).isEmpty(), "No other archive contents");
             check(level.getBlockEntity(archive.offset(0, 1, -4)) instanceof SignBlockEntity, "Actual saved archive plaque");
             SignBlockEntity sign = (SignBlockEntity) level.getBlockEntity(archive.offset(0, 1, -4));
-            StringBuilder plaque = new StringBuilder(); for (Component line : sign.getFrontText().getMessages(false)) plaque.append(line.getString());
-            check(sign.isWaxed() && plaque.toString().equals(PLAQUE), "Actual preserved waxed plaque text");
+            var plaque = Arrays.stream(sign.getFrontText().getMessages(false)).map(Component::getString).toList();
+            check(sign.isWaxed() && plaque.equals(expectedPlaque.rows()), "Actual preserved readable waxed plaque rows");
             check(AxiomJournal.open(server).completed("world"), "Production world effects have durable applied receipt");
             receipt.addProperty("native_archive_origin", archive.asLong()); receipt.addProperty("native_world_observed_process", process()); write();
         }
@@ -783,7 +799,8 @@ public final class AxiomSuccessionNativeTests {
             }
             check(seeds == 4 && princesses == 1 && drones == 1, "SAME physical native player.dat contains exactly one paid delivery");
             receipt.addProperty("target_phase", "claims_and_disk_proof_pass"); receipt.addProperty("target_process", process());
-            receipt.addProperty("target_seed", level.getSeed()); receipt.addProperty("completed_utc", Instant.now().toString());
+            receipt.addProperty("target_seed", level.getSeed());
+            System.out.println("WLM_AXIOM_REAL_SUCCESSION CLAIMS_CHECKED utc=" + Instant.now() + " transaction=" + transaction());
             receipt.addProperty("natural_reproduction", "NOT_RUN_SEPARATE_UNSHORTENED_40_MINUTE_CATTLE_AND_NATIVE_APIARY_CAMPAIGNS_REQUIRED");
             write();
             startPaidSurveyAfterClaims(playerFile);
@@ -847,9 +864,12 @@ public final class AxiomSuccessionNativeTests {
                             check(Arrays.equals(beforeJournal, Files.readAllBytes(journal))
                                     && Arrays.equals(removedPlayerBytes, Files.readAllBytes(playerFile)),
                                     "Survey must preserve exact removed saga player save and claim journal");
+                            int activeLaws = WorldAxiomService.active(server).orElseThrow().selected().size();
                             receipt.addProperty("paid_survey_phase", "actual_native_positive_occlusion_no_spyglass_forecast_pass");
+                            receipt.addProperty("completed_utc", Instant.now().toString());
                             write();
-                            System.out.println("WLM_AXIOM_REAL_SUCCESSION TARGET_PASS generation=24 active=24 fresh_draft=0 claims=4 native_player_dat=true native_entity_regions=true public_retry_no_dup=true paid_survey_native=true transaction=" + transaction());
+                            System.out.println("WLM_AXIOM_REAL_SUCCESSION TARGET_PASS generation=24 active=" + activeLaws
+                                    + " fresh_draft=0 claims=4 native_player_dat=true native_entity_regions=true public_retry_no_dup=true paid_survey_native=true transaction=" + transaction());
                             helper.succeed();
                         }));
             });

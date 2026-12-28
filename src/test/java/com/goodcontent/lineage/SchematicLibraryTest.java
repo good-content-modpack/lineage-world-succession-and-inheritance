@@ -10,6 +10,7 @@ import org.junit.jupiter.api.io.TempDir;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 
@@ -54,6 +55,22 @@ class SchematicLibraryTest {
                 () -> SchematicLibrary.publish(serverRoot, "Builder", "broken.nbt", "not gzip".getBytes(), 0));
         assertThrows(IllegalArgumentException.class,
                 () -> SchematicLibrary.publish(serverRoot, "Builder", "broken.nbt", new byte[(int) SchematicLibrary.MAX_BYTES + 1], 0));
+    }
+
+    @Test
+    void malformedStructureAndGzipAreExpectedRejectionsWithNoCatalogWrites() throws Exception {
+        CompoundTag invalid = structure(0);
+        ListTag wrongBlocks = new ListTag();
+        wrongBlocks.add(IntTag.valueOf(42));
+        invalid.put("blocks", wrongBlocks);
+        ByteArrayOutputStream upload = new ByteArrayOutputStream();
+        NbtIo.writeCompressed(invalid, upload);
+        var rejected = assertThrows(PrestigeService.RejectedArgument.class, () -> SchematicLibrary.publish(
+                serverRoot, "Builder", "wrong-blocks.nbt", upload.toByteArray(), 0));
+        assertEquals("schematic blocks must be a list of compounds", rejected.getMessage());
+        assertThrows(PrestigeService.RejectedArgument.class, () -> SchematicLibrary.publish(
+                serverRoot, "Builder", "truncated.nbt", new byte[] { 0x1f, (byte) 0x8b }, 0));
+        assertFalse(Files.exists(serverRoot.resolve(".lineage")));
     }
 
     @Test
@@ -111,6 +128,47 @@ class SchematicLibraryTest {
         NbtIo.writeCompressed(structure, upload);
         assertThrows(IllegalArgumentException.class, () -> SchematicLibrary.publish(
                 serverRoot, "Builder", "bomb.nbt", upload.toByteArray(), 0));
+    }
+
+    @Test void partialMetadataIsInvisibleButEveryChildCountsAgainstTheScanBudget() throws Exception {
+        var entry = SchematicLibrary.publish(serverRoot, "Builder", "first.nbt", compressedStructure(1), 0);
+        Path entries = serverRoot.resolve(".lineage/schematics/entries");
+        Path committed = entries.resolve(entry.id() + ".tsv");
+        Files.writeString(entries.resolve("broken.tsv.partial"), "incomplete");
+        Files.copy(committed, entries.resolve(entry.id() + ".tsv.partial"));
+        for (int i = 3; i < SchematicLibrary.MAX_DIRECTORY_SCAN; i++) Files.createDirectory(entries.resolve("ignored-" + i));
+        assertEquals(java.util.List.of(entry), SchematicLibrary.list(serverRoot));
+        assertThrows(IllegalStateException.class, () -> SchematicLibrary.publish(serverRoot,
+                "Builder", "second.nbt", compressedStructure(2), 1));
+        try (var objects = Files.list(serverRoot.resolve(".lineage/schematics/objects"))) { assertEquals(1, objects.count()); }
+        var updated = SchematicLibrary.publish(serverRoot, "Builder", "first.nbt", compressedStructure(1), 1);
+        assertEquals(java.util.List.of(updated), SchematicLibrary.list(serverRoot));
+        assertEquals("incomplete", Files.readString(entries.resolve("broken.tsv.partial")));
+    }
+
+    @Test void loadingRejectsOversizedRenamedAndInconsistentMetadata() throws Exception {
+        var entry = SchematicLibrary.publish(serverRoot, "Builder", "first.nbt", compressedStructure(1), 0);
+        Path entries = serverRoot.resolve(".lineage/schematics/entries");
+        Path committed = entries.resolve(entry.id() + ".tsv");
+        String valid = Files.readString(committed);
+        Path renamed = Files.move(committed, entries.resolve("different.tsv"));
+        assertThrows(IllegalArgumentException.class, () -> SchematicLibrary.list(serverRoot));
+        Files.move(renamed, committed);
+        Files.writeString(committed, valid.replace("author\tBuilder", "author\tSomeoneElse"));
+        assertThrows(IllegalArgumentException.class, () -> SchematicLibrary.list(serverRoot));
+        Files.writeString(committed, "x".repeat(SchematicLibrary.MAX_ENTRY_BYTES + 1));
+        assertThrows(IOException.class, () -> SchematicLibrary.list(serverRoot));
+    }
+
+    @Test void downloadChecksTheExactBytesItReturns() throws Exception {
+        var entry = SchematicLibrary.publish(serverRoot, "Builder", "first.nbt", compressedStructure(1), 0);
+        byte[] good = SchematicLibrary.download(serverRoot, entry.id());
+        Path object = serverRoot.resolve(".lineage/schematics/objects").resolve(entry.sha256() + ".nbt");
+        Files.write(object, java.util.Arrays.copyOf(good, good.length + 1));
+        assertThrows(IOException.class, () -> SchematicLibrary.download(serverRoot, entry.id()));
+        good[good.length - 1] ^= 1;
+        Files.write(object, good);
+        assertThrows(IOException.class, () -> SchematicLibrary.download(serverRoot, entry.id()));
     }
 
     private static byte[] compressedStructure(int marker) throws Exception {

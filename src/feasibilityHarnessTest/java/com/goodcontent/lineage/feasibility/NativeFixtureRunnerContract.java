@@ -31,6 +31,10 @@ public final class NativeFixtureRunnerContract {
         JsonObject process = NativeFixtureRunner.currentProcessProvenance();
         check(process.get("process_id").getAsLong() == ProcessHandle.current().pid(), "Provenance PID is the actual current public process, not a caller/environment value");
         check(Instant.parse(process.get("process_started_at").getAsString()).equals(ProcessHandle.current().info().startInstant().orElseThrow()), "Provenance start is the actual public process start Instant");
+        check(NativeFixtureRunner.canonicalSelector("nativePendingLootAndRealMaterialization").equals("nativependinglootandrealmaterialization"),
+                "Fixture guard and bare registry resolution agree on case without admitting decorated selectors");
+        check(!NativeFixtureRunner.canonicalSelector(" nativePendingLootAndRealMaterialization").equals("nativependinglootandrealmaterialization"),
+                "Do not trim or widen exact selector admission");
         List<TestFunction> first = NativeFixtureRunner.registerFunctions(UnprefixedA.class);
         List<TestFunction> second = NativeFixtureRunner.registerFunctions(UnprefixedB.class);
         check(first.size() == 1 && first.get(0).getTestName().equals("alpha"), "First actual native unprefixed registration");
@@ -85,7 +89,17 @@ public final class NativeFixtureRunnerContract {
         check(finish.contains("literal:AWAITING_SAVE") && finish.contains("literal:normal_shutdown") && finish.contains("literal:world_axioms.stopAfterFixtures") && finish.contains("getBoolean"), "Save pending is explicit and normal halt retains opt-in for succession");
         check(record.contains("isDone") && record.contains("literal:RUNNING") && record.contains("write"), "Case completion immediately attempts real atomic RUNNING publication");
         check(publication.contains("force") && publication.contains("move"), "Per-case and final publication use forced atomic file replacement");
-        check(begin.contains("addShutdownHook") && beginLambdas.contains("finalizeShutdownEvidence") && !shutdown.contains("saveEverything") && !shutdown.contains("halt"), "Disk-only evidence hook registered and wired; cannot save or stop a server");
+        check(!begin.contains("addShutdownHook") && !beginLambdas.contains("finalizeShutdownEvidence") &&
+                !shutdown.contains("saveEverything") && !shutdown.contains("halt"),
+                "No independent JVM evidence hook; disk verification cannot save or stop a server");
+        try {
+            NativeFixtureRunner.checkPreparationDeadline(java.util.concurrent.TimeUnit.MINUTES.toNanos(3), 0L, region,
+                    java.util.Map.of(region.get(0), "DONE"));
+            throw new AssertionError("Expected a never-settling native request to expire");
+        } catch (IllegalStateException expired) {
+            check(expired.getMessage().contains(region.get(region.size() - 1).toString()) &&
+                    !expired.getMessage().contains(region.get(0).toString()), "Timeout diagnoses only unsettled positions");
+        }
         check(manifestTelemetry.contains("literal:last_case_completed_at") && manifestTelemetry.contains("literal:case_status") && manifestTelemetry.contains("literal:save_mode"), "Persist exact launcher completion and save field contract");
         check(begin.contains("failInitialization") && !begin.contains("getTestFunctionsForClassName"), "Begin uses cached typed native provenance and durable failure path");
         check(begin.contains("literal:process_started_at") && begin.contains("literal:Public current process PID/startInstant unavailable; cannot qualify native provenance"), "Missing public process start identity fails initialization closed");
@@ -113,10 +127,20 @@ public final class NativeFixtureRunnerContract {
         return result;
     }
     private static void diskEvidenceControls() throws Exception {
-        Path root = Files.createTempDirectory(Path.of(System.getenv().getOrDefault("TMPDIR", "/home/dev/.tmp")), "native-shutdown-controls-");
+        String selectedRoot = System.getenv("TMPDIR");
+        Path root = selectedRoot == null || selectedRoot.isBlank()
+                ? Files.createTempDirectory("native-shutdown-controls-")
+                : Files.createTempDirectory(Path.of(selectedRoot), "native-shutdown-controls-");
         Path results = root.resolve("results.json"), world = root.resolve("world");
         Files.createDirectories(world.resolve("region"));
         Instant last = Instant.now().minusSeconds(10);
+        Path log = root.resolve("latest.log");
+        String prefix = "[00:00:01] [Server thread/INFO] [net.minecraft.server.MinecraftServer/]: ";
+        String normal = prefix + "Stopping server\n" + prefix + "ThreadedAnvilChunkStorage: All dimensions are saved\n";
+        Files.writeString(log, normal);
+        var attrs = Files.readAttributes(log, java.nio.file.attribute.BasicFileAttributes.class);
+        var boundary = new NativeFixtureRunner.ShutdownBoundary(last, log, 0, attrs.fileKey(), List.of(new ChunkPos(0, 0)));
+        Path lock = world.resolve("session.lock"); Files.writeString(lock, "synthetic lock control");
         JsonObject running = candidate(last, "PASS"); running.addProperty("status", "RUNNING");
         running.addProperty("completed", 1); running.remove("save_mode"); running.remove("case_status");
         com.google.gson.JsonArray cases = new com.google.gson.JsonArray();
@@ -126,44 +150,64 @@ public final class NativeFixtureRunnerContract {
         NativeFixtureRunner.publish(results, running);
         check(read(results).getAsJsonArray("cases").get(0).getAsJsonObject().get("passed").getAsBoolean(), "Immediate publication retains a completed case row on disk");
         String beforeCrash = Files.readString(results);
-        NativeFixtureRunner.finalizeShutdownEvidence(results, world);
+        NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
         check(Files.readString(results).equals(beforeCrash) && !read(results).get("world_saved").getAsBoolean(), "Crash-before-final preserves truthful RUNNING-with-cases and cannot become PASS");
         NativeFixtureRunner.publish(results, candidate(last, "PASS"));
-        NativeFixtureRunner.finalizeShutdownEvidence(results, world);
+        NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
         check(!read(results).get("world_saved").getAsBoolean() && read(results).has("save_error") && !read(results).has("save_evidence"), "Missing level.dat refuses save acceptance");
         Path level = world.resolve("level.dat"), region = world.resolve("region/r.0.0.mca");
-        Files.writeString(level, "SYNTHETIC FILE CONTROL ONLY"); Files.writeString(region, "SYNTHETIC REGION CONTROL ONLY");
+        Files.writeString(level, "SYNTHETIC FILE CONTROL ONLY");
+        java.nio.ByteBuffer header = java.nio.ByteBuffer.allocate(3 * 4096);
+        header.putInt(0, (2 << 8) | 1); header.putInt(4096, (int) last.getEpochSecond());
+        Files.write(region, header.array());
         Files.setLastModifiedTime(level, FileTime.from(last.minusSeconds(1)));
         NativeFixtureRunner.publish(results, candidate(last, "PASS"));
-        NativeFixtureRunner.finalizeShutdownEvidence(results, world);
+        NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
         check(!read(results).get("world_saved").getAsBoolean(), "Stale level.dat refuses save acceptance even with newer region");
         Files.setLastModifiedTime(level, FileTime.from(last.plusSeconds(1)));
         Files.setLastModifiedTime(region, FileTime.from(last));
+        Files.write(world.resolve("region/r.1.1.mca"), header.array());
         NativeFixtureRunner.publish(results, candidate(last, "PASS"));
-        NativeFixtureRunner.finalizeShutdownEvidence(results, world);
-        check(!read(results).get("world_saved").getAsBoolean(), "Region mtime equal to case completion is not strictly after it");
+        NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
+        check(!read(results).get("world_saved").getAsBoolean(), "An unrelated recent region cannot qualify a stale fixture region");
         Files.setLastModifiedTime(region, FileTime.from(last.plusSeconds(2)));
         NativeFixtureRunner.publish(results, candidate(last, "PASS"));
-        NativeFixtureRunner.finalizeShutdownEvidence(results, world);
+        NativeFixtureRunner.finalizeShutdownEvidence(results, world, null);
+        check(!read(results).get("world_saved").getAsBoolean(), "Finished cases without a confirmed shutdown cannot qualify");
+        NativeFixtureRunner.publish(results, candidate(last, "PASS"));
+        Files.writeString(log, normal + "[00:00:02] [IO-Worker/ERROR] [minecraft/ChunkMap]: Failed to save chunk\n");
+        NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
+        check(!read(results).get("world_saved").getAsBoolean(), "Native save error invalidates otherwise fresh disk files");
+        Files.writeString(log, normal);
+        NativeFixtureRunner.publish(results, candidate(last, "PASS"));
+        try (var session = java.nio.channels.FileChannel.open(lock, java.nio.file.StandardOpenOption.WRITE);
+             var held = session.lock()) {
+            NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
+        }
+        check(!read(results).get("world_saved").getAsBoolean(), "World still locked by server cannot qualify");
+        NativeFixtureRunner.publish(results, candidate(last, "PASS"));
+        NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
         JsonObject saved = read(results), evidence = saved.getAsJsonObject("save_evidence");
-        check(saved.get("world_saved").getAsBoolean() && saved.get("status").getAsString().equals("PASS") && !saved.has("save_error"), "Only post-case level and region evidence upgrades eligible case PASS");
+        check(saved.get("world_saved").getAsBoolean() && saved.get("status").getAsString().equals("PASS") && !saved.has("save_error"), "Only clean native stop and affected fixture chunk evidence upgrades an eligible case PASS");
+        NativeFixtureRunner.finalizeShutdownEvidence(results, world, null);
+        check(read(results).equals(saved), "A duplicate or missing boundary cannot damage finalized clean evidence");
         JsonObject identity = NativeFixtureRunner.currentProcessProvenance();
         check(saved.get("process_id").equals(identity.get("process_id")) && saved.get("process_started_at").equals(identity.get("process_started_at")), "Save hook preserves captured process PID/start provenance unchanged");
         check(evidence.get("region_files").getAsInt() == 1 && evidence.get("level_dat_sha256").getAsString().equals(java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(level)))) && Instant.parse(evidence.get("verified_at").getAsString()).isAfter(last), "Exact save evidence fields retain real disk hash/count/time");
         NativeFixtureRunner.publish(results, candidate(last, "FAIL"));
-        NativeFixtureRunner.finalizeShutdownEvidence(results, world);
+        NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
         check(read(results).get("world_saved").getAsBoolean() && read(results).get("status").getAsString().equals("FAIL"), "Real save evidence can never turn a failed case verdict into PASS");
         JsonObject incomplete = candidate(last, "PASS"); incomplete.addProperty("completed", 1);
-        NativeFixtureRunner.publish(results, incomplete); NativeFixtureRunner.finalizeShutdownEvidence(results, world);
+        NativeFixtureRunner.publish(results, incomplete); NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
         check(!read(results).get("world_saved").getAsBoolean(), "Incomplete campaigns cannot qualify on mtimes alone");
         JsonObject future = candidate(Instant.now().plusSeconds(3600), "PASS");
-        NativeFixtureRunner.publish(results, future); NativeFixtureRunner.finalizeShutdownEvidence(results, world);
+        NativeFixtureRunner.publish(results, future); NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
         check(!read(results).get("world_saved").getAsBoolean(), "Future case timestamp refuses ambiguous save evidence");
         JsonObject missingTime = candidate(last, "PASS"); missingTime.remove("last_case_completed_at");
-        NativeFixtureRunner.publish(results, missingTime); NativeFixtureRunner.finalizeShutdownEvidence(results, world);
+        NativeFixtureRunner.publish(results, missingTime); NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
         check(!read(results).get("world_saved").getAsBoolean(), "Missing case timestamp refuses save evidence");
         Files.writeString(region, "");
-        NativeFixtureRunner.publish(results, candidate(last, "PASS")); NativeFixtureRunner.finalizeShutdownEvidence(results, world);
+        NativeFixtureRunner.publish(results, candidate(last, "PASS")); NativeFixtureRunner.finalizeShutdownEvidence(results, world, boundary);
         check(!read(results).get("world_saved").getAsBoolean(), "Empty region file is not save evidence");
         System.out.println("Synthetic disk controls retained at " + root + "; not Minecraft save acceptance");
     }

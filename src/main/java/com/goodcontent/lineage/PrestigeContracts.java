@@ -130,6 +130,7 @@ public final class PrestigeContracts {
         if (!fields.get("seed_mode").equals("random")) throw new IllegalArgumentException("seed_mode is not random");
         String lineage = fields.get("lineage");
         long baseGeneration = parseNonNegativeLong("base_generation", fields.get("base_generation"));
+        requireResetBase(baseGeneration);
         String transaction = fields.get("transaction");
         String world = fields.get("world");
         validateId("lineage ID", lineage);
@@ -252,12 +253,19 @@ public final class PrestigeContracts {
     }
 
     static void confirmReset(Path path, Reset reset) throws IOException {
-        DurableControlFile.confirm(path, contractBytes(resetLines(reset)));
+        DurableControlFile.confirm(path, resetBytes(reset));
+    }
+
+    static byte[] resetBytes(Reset reset) { return contractBytes(resetLines(reset)); }
+
+    static void requireResetBase(long generation) {
+        if (generation < 0) throw new IllegalArgumentException("base generation is negative");
+        if (generation == Long.MAX_VALUE) throw new IllegalArgumentException("Prestige generation is exhausted; no successor can be created");
     }
 
     private static List<String> resetLines(Reset reset) {
         validateId("lineage ID", reset.lineageId());
-        if (reset.baseGeneration() < 0) throw new IllegalArgumentException("base generation is negative");
+        requireResetBase(reset.baseGeneration());
         validateId("transaction ID", reset.transactionId());
         validateWorldName(reset.worldName());
         validateBiomes(reset.biomes());
@@ -274,8 +282,10 @@ public final class PrestigeContracts {
     }
 
     static void confirmWorldBinding(Path path, WorldBinding binding) throws IOException {
-        DurableControlFile.confirm(path, contractBytes(worldBindingLines(binding)));
+        DurableControlFile.confirm(path, worldBindingBytes(binding));
     }
+
+    static byte[] worldBindingBytes(WorldBinding binding) { return contractBytes(worldBindingLines(binding)); }
 
     private static List<String> worldBindingLines(WorldBinding binding) {
         validateId("lineage ID", binding.lineageId());
@@ -306,7 +316,7 @@ public final class PrestigeContracts {
                 "generation\t" + binding.generation()));
     }
 
-    private static void writeNewControl(Path path, byte[] bytes) throws IOException {
+    static void writeNewControl(Path path, byte[] bytes) throws IOException {
         Path parent = path.toAbsolutePath().getParent();
         Files.createDirectories(parent);
         Path partial = null;
@@ -324,10 +334,10 @@ public final class PrestigeContracts {
         } catch (IOException | UnsupportedOperationException failure) {
             if (!linked) {
                 if (failure instanceof IOException io) throw io;
-                throw new IOException("binding filesystem does not support atomic no-clobber publication", failure);
+                throw new IOException("Control filesystem does not support atomic no-clobber publication", failure);
             }
             try { DurableControlFile.confirm(path, bytes); }
-            catch (IOException recovery) { failure.addSuppressed(recovery); throw new IOException("Binding publication durability is unconfirmed", failure); }
+            catch (IOException recovery) { failure.addSuppressed(recovery); throw new IOException("Control publication durability is unconfirmed", failure); }
         } finally {
             if (partial != null) Files.deleteIfExists(partial);
         }

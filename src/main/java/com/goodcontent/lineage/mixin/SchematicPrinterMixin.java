@@ -18,8 +18,4 @@ public abstract class SchematicPrinterMixin implements SchematicPrinterAccess {
         return blockReader.getBlockState(getCurrentTarget());
     }
 
-    @Override
-    public void worldLifecycleManager$replaceCurrentState(BlockState state) {
-        blockReader.setBlock(getCurrentTarget(), state, 3);
-    }
 }

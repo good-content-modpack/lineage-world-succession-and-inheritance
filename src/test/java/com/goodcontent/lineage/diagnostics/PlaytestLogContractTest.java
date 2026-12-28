@@ -54,6 +54,36 @@ public final class PlaytestLogContractTest {
         check(bounded.substring(bounded.indexOf("BC_PLAYTEST")).length() <= 2048, "record too long");
         check(bounded.contains("truncated=true"), "truncation not reported");
     }
+    @Test void completeFieldsAndUnambiguousSummaryTuple() {
+        Capture sink = new Capture(); PlaytestLog log = new PlaytestLog("test_mod", sink, () -> 0L, new Properties());
+        log.event("a.b", "c", "server", "ok", "d", () -> "");
+        log.event("a", "b.c", "server", "ok", "d", () -> "");
+        log.event("x".repeat(90), "shared-prefix-first", "server", "ok", "ordinary", () -> "");
+        log.event("x".repeat(90), "shared-prefix-second", "server", "ok", "ordinary", () -> "");
+        log.event("test", "long", "server", "ok", "test", () -> PlaytestLog.fields(
+            "complete", "escaped \"word\"", "too_long", "a \"b\" ".repeat(800)));
+        String line = sink.messages.get(sink.messages.size() - 1);
+        check(line.contains(PlaytestLog.fields("complete", "escaped \"word\"")), "prior quoted value was damaged");
+        check(line.endsWith(" truncated=true") && !line.contains("too_long="), "truncation lost field framing");
+        log.reset("server");
+        String summary = sink.messages.get(sink.messages.size() - 1);
+        check(summary.contains("reason0_category=a.b reason0_event=c reason0_code=d reason0_count=1"), "first tuple missing");
+        check(summary.contains("reason1_category=a reason1_event=b.c reason1_code=d reason1_count=1"), "delimited tuple merged");
+        check(summary.contains("reason2_event=shared-prefix-first") && summary.contains("reason3_event=shared-prefix-second"), "composite keys lost distinct suffixes");
+    }
+    @Test void localDisconnectDoesNotOwnServerSummary() throws Exception {
+        String source = java.nio.file.Files.readString(java.nio.file.Path.of("src/main/java/com/goodcontent/lineage/PlaytestDiagnostics.java"));
+        String adapter = source.substring(source.indexOf("class ClientLifecycle"), source.indexOf("class Startup"));
+        check(adapter.contains("PrestigeClientState.disconnect") && !adapter.contains("LOG.reset"), "disconnect reset server aggregation");
+        check(source.contains("void stopped(ServerStoppedEvent event) { LOG.reset(\"server\"); }"), "missing owning teardown");
+        Capture sink = new Capture(); var log = new PlaytestLog("lineage", sink, () -> 0L, new Properties());
+        log.event("cannon", "rule_edit", "server", "ok", "edited", () -> "");
+        check(log.aggregationKeys() == 1, "pending server event lost before stop");
+        log.reset("server");
+        log.reset("server");
+        check(sink.messages.stream().filter(line -> line.contains("event=logging.summary")).count() == 1, "not exactly one summary");
+        check(sink.messages.get(1).contains("side=server") && sink.messages.get(1).contains("reason0_event=rule_edit"), "wrong lifecycle summary");
+    }
     @Test public void traceRequiresValidMatchingFocusAndExpiresWithoutRearming() {
         Capture sink = new Capture(); sink.trace = true;
         AtomicLong now = new AtomicLong();
@@ -110,6 +140,7 @@ public final class PlaytestLogContractTest {
         tests.disabledIsLazyAndStatusIsExplicit(); tests.globalBudgetSummariesAndTeardownDoNotRearmAllowance();
         tests.boundedCardinalityEscapingAndLength(); tests.traceRequiresValidMatchingFocusAndExpiresWithoutRearming();
         tests.concurrentProducersShareOneBudget(); tests.sourceIdentityIsBoundedAndRejectsOtherModsOrMalformedMetadata();
-        System.out.println("PlaytestLog contract: 6 cases passed");
+        tests.completeFieldsAndUnambiguousSummaryTuple(); tests.localDisconnectDoesNotOwnServerSummary();
+        System.out.println("PlaytestLog contract: 8 cases passed");
     }
 }

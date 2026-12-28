@@ -31,6 +31,20 @@ public final class DurableControlFile {
         replace(file, bytes, DurableControlFile::openDirectory);
     }
 
+    /** Forced file and atomic replacement only. Never use this as authorization for a durable receipt. */
+    public static void replaceOrdinarySave(Path file, byte[] bytes) throws IOException {
+        replace(file, bytes, parent -> new DirectoryBarrier() {
+            public void force() {}
+            public void close() {}
+        });
+    }
+
+    public static void requireDirectoryBarrier(Path path) throws IOException {
+        Files.createDirectories(path);
+        try (DirectoryBarrier directory = openDirectory(path)) { directory.force(); }
+        catch (UnsupportedOperationException failure) { throw new IOException("Durable receipt directory barrier is unsupported: " + path, failure); }
+    }
+
     static void replace(Path file, byte[] bytes, DirectoryOpener directories) throws IOException {
         Path target = file.toAbsolutePath();
         Path parent = target.getParent();
@@ -83,6 +97,17 @@ public final class DurableControlFile {
             if (!Arrays.equals(actual, expected) || input.read() != -1) throw new IOException("Installed contract bytes changed: " + file.getFileName());
         }
         try (DirectoryBarrier directory = directories.open(file.getParent())) { directory.force(); }
+    }
+
+    static void delete(Path path) throws IOException {
+        Path parent = path.toAbsolutePath().getParent();
+        if (!PrestigeContracts.regularFileOrAbsent(path) && Files.notExists(parent, LinkOption.NOFOLLOW_LINKS)) return;
+        try (DirectoryBarrier directory = openDirectory(parent)) {
+            directory.force();
+            Files.deleteIfExists(path);
+            // A prior attempt may have unlinked this file but failed its post-unlink barrier.
+            directory.force();
+        }
     }
 
     private static DirectoryBarrier openDirectory(Path parent) throws IOException {

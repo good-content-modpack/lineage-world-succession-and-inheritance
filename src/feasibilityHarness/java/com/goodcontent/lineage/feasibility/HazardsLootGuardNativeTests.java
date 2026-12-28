@@ -25,7 +25,7 @@ import net.minecraft.world.level.block.entity.ChestBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.TickEvent;
-import net.minecraftforge.event.server.ServerStoppedEvent;
+import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.gametest.GameTestHolder;
 import net.minecraftforge.gametest.PrefixGameTestTemplate;
 import net.minecraftforge.registries.ForgeRegistries;
@@ -43,7 +43,10 @@ public final class HazardsLootGuardNativeTests {
     public static void nativePendingLootAndRealMaterialization(GameTestHelper helper) {
         Session session = new Session(helper);
         try { session.install(); }
-        catch (Throwable error) { session.close(); helper.fail("Hazards fixture setup: " + error); }
+        catch (Throwable error) {
+            try { session.close(); } catch (Throwable cleanup) { error.addSuppressed(cleanup); }
+            helper.fail("Hazards fixture setup: " + error);
+        }
     }
 
     private static final class Session {
@@ -52,12 +55,21 @@ public final class HazardsLootGuardNativeTests {
         private final List<BlockPos> positions = new ArrayList<>();
         private final List<BlockState> originals = new ArrayList<>();
         private final List<ChestBlockEntity> chests = new ArrayList<>();
+        private final List<Placement> placements = new ArrayList<>();
+        private static final class Placement {
+            final BlockPos position;
+            final BlockState original;
+            BlockState actual = Blocks.CHEST.defaultBlockState();
+            ChestBlockEntity chest;
+            boolean removedByUs;
+            Placement(BlockPos position, BlockState original) { this.position = position; this.original = original; }
+        }
         private final List<CompoundTag> pending = new ArrayList<>();
         private final long[] emissions = new long[4];
         private final long[] firstEmission = new long[4];
         private Consumer<RadiationEmissionEvent> radiation;
         private Consumer<TickEvent.ServerTickEvent> lifetime;
-        private Consumer<ServerStoppedEvent> stopping;
+        private Consumer<ServerStoppingEvent> stopping;
         private boolean registeredRadiation, registeredLifetime, registeredStopping, observing, closed;
         private int phase, phaseAge, age;
         private long startGameTime, insertedAt;
@@ -107,10 +119,17 @@ public final class HazardsLootGuardNativeTests {
             stopping = event -> { if (event.getServer() == level.getServer()) close(); };
             MinecraftForge.EVENT_BUS.addListener(lifetime); registeredLifetime = true;
             MinecraftForge.EVENT_BUS.addListener(stopping); registeredStopping = true;
-            for (BlockPos pos : positions) {
-                require(level.setBlock(pos, Blocks.CHEST.defaultBlockState(), 3), "Native chest placement failed");
+            for (int i = 0; i < positions.size(); i++) {
+                BlockPos pos = positions.get(i);
+                var placement = new Placement(pos, originals.get(i));
+                require(level.setBlock(pos, placement.actual, 3), "Native chest placement failed");
+                placements.add(placement); // Placement ownership precedes the block-entity readback.
+                BlockState actual = level.getBlockState(pos);
+                require(actual.is(Blocks.CHEST), "Native placement did not retain a chest");
+                placement.actual = actual;
                 require(level.getBlockEntity(pos) instanceof ChestBlockEntity, "No actual native chest BE");
-                chests.add((ChestBlockEntity) level.getBlockEntity(pos));
+                placement.chest = (ChestBlockEntity) level.getBlockEntity(pos);
+                chests.add(placement.chest);
             }
             chests.get(0).setLootTable(NONEMPTY, 0x4a11L);
             chests.get(1).setLootTable(EMPTY, 0x4b22L);
@@ -166,9 +185,10 @@ public final class HazardsLootGuardNativeTests {
                 } else if (phaseAge >= 40 && emissions[1] > 0 && firstEmission[1] >= insertedAt) {
                     for (int index = 0; index < 4; index++) require(singleGhostpitch(chests.get(index)), "Materialized fixed-item inventory changed");
                     require(HazardsLootPolicyObserver.count(positions.get(1), true, false) > 0, "No actual Nuclear eligible policy visit after real insertion");
-                    System.out.println("WLM_HAZARDS_SUPPORT PASS scope=native_loot_and_fixed_dispatch not_human_menu=true not_dose_or_heat_acceptance=true game_time="
-                            + level.getGameTime() + " " + HazardsLootPolicyObserver.summary());
+                    String proof = HazardsLootPolicyObserver.summary();
                     close();
+                    System.out.println("WLM_HAZARDS_SUPPORT PASS scope=native_loot_and_fixed_dispatch not_human_menu=true not_dose_or_heat_acceptance=true game_time="
+                            + level.getGameTime() + " " + proof);
                     helper.succeed();
                     return;
                 }
@@ -205,22 +225,32 @@ public final class HazardsLootGuardNativeTests {
         }
 
         void close() {
-            if (closed) return;
-            closed = true;
-            if (registeredRadiation) MinecraftForge.EVENT_BUS.unregister(radiation);
-            if (registeredLifetime) MinecraftForge.EVENT_BUS.unregister(lifetime);
-            if (registeredStopping) MinecraftForge.EVENT_BUS.unregister(stopping);
-            if (observing) HazardsLootPolicyObserver.end(level);
-            // Restore only positions this session actually placed, not other template blocks or another BE.
-            for (int index = 0; index < chests.size(); index++) {
-                BlockPos pos = positions.get(index);
-                if (level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null)
-                    throw new IllegalStateException("Owned cleanup chunk no longer resident at " + pos);
-                if (level.getBlockEntity(pos) != chests.get(index)) throw new IllegalStateException("Owned cleanup identity changed at " + pos);
-                // Remove only our actual BE first so native chest removal cannot roll pending loot or drop fixture items.
-                level.removeBlockEntity(pos);
-                if (!level.setBlock(pos, originals.get(index), 3)) throw new IllegalStateException("Owned cleanup failed at " + pos);
-            }
+            closed = true; // Stops gameplay callbacks; failed teardown can still be retried at shutdown.
+            var cleanup = new FixtureRestoration();
+            if (registeredRadiation) cleanup.attempt("radiation listener", () -> { MinecraftForge.EVENT_BUS.unregister(radiation); registeredRadiation = false; });
+            if (registeredLifetime) cleanup.attempt("lifetime listener", () -> { MinecraftForge.EVENT_BUS.unregister(lifetime); registeredLifetime = false; });
+            if (observing) cleanup.attempt("policy observation", () -> { HazardsLootPolicyObserver.end(level); observing = false; });
+            for (Placement placement : List.copyOf(placements)) cleanup.attempt("fixture chest " + placement.position, () -> {
+                restore(placement);
+                placements.remove(placement);
+            });
+            if (cleanup.clean() && registeredStopping) cleanup.attempt("shutdown listener", () -> {
+                MinecraftForge.EVENT_BUS.unregister(stopping); registeredStopping = false;
+            });
+            if (!cleanup.clean()) throw new java.io.UncheckedIOException(cleanup.failure());
+        }
+
+        private void restore(Placement placement) {
+            BlockPos pos = placement.position;
+            if (level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null)
+                throw new IllegalStateException("Owned cleanup chunk no longer resident at " + pos);
+            var found = level.getBlockEntity(pos);
+            if (!level.getBlockState(pos).equals(placement.actual) || found != (placement.removedByUs ? null : placement.chest))
+                throw new IllegalStateException("Owned cleanup identity changed at " + pos);
+            // Remove only our BE first, so native removal cannot roll pending loot or drop fixture items.
+            if (found != null) { level.removeBlockEntity(pos); placement.removedByUs = true; }
+            level.setBlock(pos, placement.original, 3);
+            if (!level.getBlockState(pos).equals(placement.original)) throw new IllegalStateException("Owned cleanup failed at " + pos);
         }
     }
 

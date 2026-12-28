@@ -17,7 +17,9 @@ import io.netty.channel.ChannelOutboundHandlerAdapter;
 import io.netty.channel.ChannelPromise;
 import io.netty.channel.embedded.EmbeddedChannel;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -27,7 +29,9 @@ import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.server.level.TicketType;
 import net.minecraft.world.InteractionHand;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.entity.Pose;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -44,6 +48,8 @@ import net.minecraftforge.event.server.ServerStoppedEvent;
  * Caller retains the returned cleanup handle for unrelated case failure/cancellation.
  */
 public final class PaidSurveyNativeChecks {
+    private static final TicketType<UUID> RESTORE_TICKET = TicketType.create("lineage_paid_survey_restore",
+            java.util.Comparator.<UUID>naturalOrder(), 260);
     private PaidSurveyNativeChecks() {}
 
     /** Creates only its own ordinary ticking native actor; never substitutes for the saga claim actor. */
@@ -63,18 +69,22 @@ public final class PaidSurveyNativeChecks {
             @Override protected void initChannel(Channel nativeChannel) { nativeChannel.pipeline().addLast("packet_handler", connection); }
         });
         Runnable cleanup = () -> {
-            try { if (server.getPlayerList().getPlayer(id) == actor) server.getPlayerList().remove(actor); }
-            finally {
-                channel.finishAndReleaseAll();
-                for (LevelResource resource : List.of(LevelResource.PLAYER_DATA_DIR, LevelResource.PLAYER_STATS_DIR,
-                        LevelResource.PLAYER_ADVANCEMENTS_DIR)) {
-                    var directory = server.getWorldPath(resource);
-                    for (String suffix : List.of(".dat", ".dat_old", ".json")) {
-                        try { Files.deleteIfExists(directory.resolve(id + suffix)); }
-                        catch (java.io.IOException error) { throw new IllegalStateException("Cannot remove owned survey player file " + id, error); }
-                    }
+            var restoration = new com.goodcontent.lineage.feasibility.FixtureRestoration();
+            restoration.attempt("unregister survey actor", () -> {
+                if (server.getPlayerList().getPlayer(id) == actor) server.getPlayerList().remove(actor);
+            });
+            restoration.attempt("close survey actor channel", channel::finishAndReleaseAll);
+            if (server.getPlayerList().getPlayer(id) != null)
+                restoration.attempt("survey actor files", () -> { throw new IllegalStateException("Actor UUID still listed; files retained"); });
+            else for (LevelResource resource : List.of(LevelResource.PLAYER_DATA_DIR, LevelResource.PLAYER_STATS_DIR,
+                    LevelResource.PLAYER_ADVANCEMENTS_DIR)) {
+                var directory = server.getWorldPath(resource);
+                for (String suffix : List.of(".dat", ".dat_old", ".json")) {
+                    var path = directory.resolve(id + suffix);
+                    restoration.attempt("remove owned survey file " + path.getFileName(), () -> Files.deleteIfExists(path));
                 }
             }
+            if (!restoration.clean()) throw new java.io.UncheckedIOException(restoration.failure());
         };
         Session session = null;
         try {
@@ -91,7 +101,8 @@ public final class PaidSurveyNativeChecks {
             session.install();
             return session;
         } catch (Throwable error) {
-            if (session != null) session.close(); else cleanup.run();
+            try { if (session != null) session.close(); else cleanup.run(); }
+            catch (Throwable secondary) { error.addSuppressed(secondary); }
             throw new IllegalStateException("Owned ordinary survey actor setup failed", error);
         }
     }
@@ -100,7 +111,10 @@ public final class PaidSurveyNativeChecks {
     public static AutoCloseable start(GameTestHelper helper, ServerPlayer actor, Runnable onSuccess) {
         Session session = new Session(helper, actor, onSuccess);
         try { session.install(); }
-        catch (Throwable error) { session.close(); throw new IllegalStateException("Survey check setup failed", error); }
+        catch (Throwable error) {
+            try { session.close(); } catch (Throwable secondary) { error.addSuppressed(secondary); }
+            throw new IllegalStateException("Survey check setup failed", error);
+        }
         return session;
     }
 
@@ -117,6 +131,9 @@ public final class PaidSurveyNativeChecks {
         final String handlerName = "axioms-survey-observer-" + UUID.randomUUID();
         final List<String> messages = new CopyOnWriteArrayList<>();
         final Map<BlockPos, BlockState> originals = new LinkedHashMap<>();
+        final Map<BlockPos, BlockState> placed = new LinkedHashMap<>();
+        final Set<ChunkPos> pinned = new LinkedHashSet<>();
+        final UUID ticketOwner = UUID.randomUUID();
         final ItemStack mainHand, offHand;
         final Pose pose;
         final BlockPos origin, samplePos, wallPos;
@@ -160,6 +177,12 @@ public final class PaidSurveyNativeChecks {
         }
 
         void install() throws Exception {
+            var chunkSource = level.getChunkSource();
+            for (BlockPos pos : originals.keySet()) {
+                ChunkPos chunk = new ChunkPos(pos);
+                require(chunkSource.getChunkNow(chunk.x, chunk.z) != null, "Never pin a nonresident target chunk");
+                if (pinned.add(chunk)) chunkSource.addRegionTicket(RESTORE_TICKET, chunk, 0, ticketOwner);
+            }
             // Same-action state comparison: ordinary later calendar ticks are not attributed to a read.
             var calendar = CalendarSavedData.get(actor.server).calendar();
             var before = calendar.state();
@@ -172,6 +195,7 @@ public final class PaidSurveyNativeChecks {
             var sample = ExplorationNative.surfaceSamples().stream().findFirst().orElseThrow();
             require(sample.defaultBlockState().canSurvive(level, samplePos), "Native surface sample requires genuine support at fixture position");
             require(level.setBlock(samplePos, sample.defaultBlockState(), 3), "Native sample fixture placement failed");
+            placed.put(samplePos, sample.defaultBlockState());
             actor.setPose(Pose.STANDING);
             actor.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
             channel.pipeline().addFirst(handlerName, new ChannelOutboundHandlerAdapter() {
@@ -219,6 +243,7 @@ public final class PaidSurveyNativeChecks {
                 } else if (stage == 2 && stageAge >= 45) {
                     require(messages.isEmpty(), "Cancelled/no-use survey emitted a later hint");
                     require(level.setBlock(wallPos, Blocks.STONE.defaultBlockState(), 3), "Native occluder placement failed");
+                    placed.put(wallPos, Blocks.STONE.defaultBlockState());
                     messages.clear(); actor.startUsingItem(InteractionHand.MAIN_HAND);
                     require(actor.isUsingItem(), "Second native spyglass use did not start after ordinary cooldown");
                     stage = 3; stageAge = 0;
@@ -233,7 +258,8 @@ public final class PaidSurveyNativeChecks {
                 }
                 if (!success) helper.runAfterDelay(1, this::step);
             } catch (Throwable error) {
-                close(); helper.fail("Paid survey native check: " + error.getClass().getSimpleName() + ": " + error.getMessage()); return;
+                try { close(); } catch (Throwable secondary) { error.addSuppressed(secondary); }
+                helper.fail("Paid survey native check: " + error + " suppressed=" + java.util.Arrays.toString(error.getSuppressed())); return;
             }
             if (success) {
                 close();
@@ -245,25 +271,27 @@ public final class PaidSurveyNativeChecks {
         @Override public void close() {
             if (closed) return;
             closed = true;
-            try {
-                actor.stopUsingItem();
-                actor.setItemInHand(InteractionHand.MAIN_HAND, mainHand.copy());
-                actor.setItemInHand(InteractionHand.OFF_HAND, offHand.copy());
-                actor.setPose(pose);
-                for (var entry : originals.entrySet()) {
-                    BlockPos pos = entry.getKey();
-                    if (level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) != null)
-                        level.setBlock(pos, entry.getValue(), 3);
-                }
-            } finally {
-                try { if (installedHandler && channel.pipeline().get(handlerName) != null) channel.pipeline().remove(handlerName); }
-                finally {
-                    try {
-                        if (installedLifetime) MinecraftForge.EVENT_BUS.unregister(lifetime);
-                        if (installedStopping) MinecraftForge.EVENT_BUS.unregister(stopping);
-                    } finally { onCleanup.run(); }
-                }
-            }
+            var cleanup = new com.goodcontent.lineage.feasibility.FixtureRestoration();
+            cleanup.attempt("stop item use", actor::stopUsingItem);
+            cleanup.attempt("restore main hand", () -> actor.setItemInHand(InteractionHand.MAIN_HAND, mainHand.copy()));
+            cleanup.attempt("restore off hand", () -> actor.setItemInHand(InteractionHand.OFF_HAND, offHand.copy()));
+            cleanup.attempt("restore pose", () -> actor.setPose(pose));
+            for (var entry : placed.entrySet()) cleanup.attempt("restore survey block " + entry.getKey(), () -> {
+                BlockPos pos = entry.getKey();
+                var chunk = level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+                require(chunk != null, "Owned survey block is no longer resident");
+                require(chunk.getBlockState(pos).equals(entry.getValue()) && level.getBlockEntity(pos) == null,
+                        "Owned survey block was replaced, refuse to overwrite it");
+                level.setBlock(pos, originals.get(pos), 3);
+                require(level.getBlockState(pos).equals(originals.get(pos)), "Survey block restoration was not accepted");
+            });
+            for (ChunkPos chunk : pinned) cleanup.attempt("release owned survey ticket " + chunk,
+                    () -> level.getChunkSource().removeRegionTicket(RESTORE_TICKET, chunk, 0, ticketOwner));
+            cleanup.attempt("remove channel handler", () -> { if (installedHandler && channel.pipeline().get(handlerName) != null) channel.pipeline().remove(handlerName); });
+            cleanup.attempt("remove lifetime callback", () -> { if (installedLifetime) MinecraftForge.EVENT_BUS.unregister(lifetime); });
+            cleanup.attempt("remove shutdown callback", () -> { if (installedStopping) MinecraftForge.EVENT_BUS.unregister(stopping); });
+            cleanup.attempt("cleanup actor", onCleanup::run);
+            if (!cleanup.clean()) throw new java.io.UncheckedIOException(cleanup.failure());
         }
     }
 }

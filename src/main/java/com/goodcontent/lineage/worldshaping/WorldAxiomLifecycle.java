@@ -4,6 +4,8 @@ import com.goodcontent.lineage.PrestigeContracts;
 import com.goodcontent.lineage.PrestigeMod;
 import com.goodcontent.lineage.PrestigeService;
 import com.goodcontent.lineage.WorldCondenserMenu;
+import java.util.TreeSet;
+import java.util.function.Predicate;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
@@ -37,28 +39,39 @@ public final class WorldAxiomLifecycle {
         }
     }
     @SubscribeEvent public static void stop(ServerStoppedEvent event) { AxiomClaims.clear(event.getServer()); WorldAxiomService.clear(event.getServer()); }
+    static String status(AxiomContracts.Build build, Predicate<String> available) {
+        var active = new TreeSet<String>();
+        var unavailable = new TreeSet<String>();
+        for (String selected : build.selected()) (available.test(selected) ? active : unavailable).add(selected);
+        return "World Axioms generation=" + build.targetGeneration() + " transaction=" + build.transaction()
+                + " active=" + String.join(",", active) + " unavailable=" + String.join(",", unavailable);
+    }
+
     @SubscribeEvent public static void commands(RegisterCommandsEvent event) {
         if (event.getCommandSelection() == Commands.CommandSelection.INTEGRATED) return;
         event.getDispatcher().register(Commands.literal("world_axioms")
             .executes(context -> {
                 ServerPlayer player = context.getSource().getPlayerOrException();
+                var previous = player.containerMenu;
                 NetworkHooks.openScreen(player, new SimpleMenuProvider((id, inventory, ignored) -> new WorldCondenserMenu(id, inventory, BlockPos.ZERO, true, 0), Component.literal("World Axioms")), buffer -> {
                     buffer.writeBlockPos(BlockPos.ZERO); buffer.writeBoolean(true); buffer.writeVarInt(0);
                 });
-                WorldAxiomNetwork.send(player, ""); return 1;
+                if (player.containerMenu == previous) return 0;
+                WorldAxiomNetwork.openFromCommand(player); return 1;
             })
             .then(Commands.literal("status").executes(context -> {
                 try {
                     var active = WorldAxiomService.active(context.getSource().getServer());
-                    context.getSource().sendSuccess(() -> Component.literal(active.map(build -> "World Axioms generation=" + build.targetGeneration() + " transaction=" + build.transaction() + " active=" + String.join(",", new java.util.TreeSet<>(build.selected()))).orElse("World Axioms: no paid laws in this generation")), false);
+                    context.getSource().sendSuccess(() -> Component.literal(active.map(build -> status(build, WorldAxiomService::available))
+                            .orElse("World Axioms: no paid laws in this generation")), false);
                     return 1;
                 } catch (Exception error) { context.getSource().sendFailure(Component.literal("World-law state rejected: " + error.getMessage())); return 0; }
             }))
             .then(Commands.literal("discard-draft").requires(source -> source.hasPermission(4)).executes(context -> {
                 try {
                     ServerPlayer player = context.getSource().getPlayerOrException(); WorldAxiomService.requireAccess(player, true);
-                    if (WorldAxiomService.locked(player.server)) throw new IllegalStateException("Cancel the staged succession before discarding a draft");
-                    WorldAxiomService.discardDraft(player.server); WorldAxiomNetwork.send(player, ""); return 1;
+                    WorldAxiomService.recoverDraft(player, WorldAxiomService.recoverableDraft(player));
+                    WorldAxiomNetwork.send(player, ""); return 1;
                 } catch (Exception error) { context.getSource().sendFailure(Component.literal("World-law recovery refused: " + error.getMessage())); return 0; }
             })));
     }

@@ -80,7 +80,7 @@ public final class WorldCondenserGameTests {
                 .mapToObj(index -> "fixture:biome_" + index).toList();
         var packet = new PrestigeNetwork.StatePacket(PrestigeNetwork.ViewKind.RESET, "", "draft", "world",
                 BlockPos.ZERO, 2, 1, List.of(biomes.get(0), biomes.get(1)), "Builder", true,
-                PrestigeService.Recovery.NONE, biomes, List.of(), List.of("biome_selection"), 2);
+                PrestigeService.Recovery.NONE, biomes, List.of(), List.of("biome_selection"), 2, "", 3);
         FriendlyByteBuf roundTrip = new FriendlyByteBuf(Unpooled.buffer());
         try {
             PrestigeNetwork.StatePacket.encode(packet, roundTrip);
@@ -117,7 +117,7 @@ public final class WorldCondenserGameTests {
             oversized.release();
         }
         var manifest = new PrestigeNetwork.SyncManifestPacket(List.of(new PrestigeNetwork.ClientEntry(
-                "entry", "Builder", "plan.nbt", 12, "a".repeat(64))));
+                "a".repeat(16) + "-builder", "Builder", "plan.nbt", 12, "a".repeat(64))));
         FriendlyByteBuf manifestRoundTrip = new FriendlyByteBuf(Unpooled.buffer());
         try {
             PrestigeNetwork.SyncManifestPacket.encode(manifest, manifestRoundTrip);
@@ -175,8 +175,8 @@ public final class WorldCondenserGameTests {
         var access = (SchematicannonSubstitutionAccess) cannon;
         var source = new ResourceLocation("minecraft", "stone");
         var target = new ResourceLocation("minecraft", "cobblestone");
-        access.worldLifecycleManager$setSubstitution(source, target);
-        java.util.UUID owner=java.util.UUID.randomUUID();access.worldLifecycleManager$author(source,owner);
+        java.util.UUID owner = java.util.UUID.randomUUID();
+        access.worldLifecycleManager$setSubstitution(source, target, owner);
         CompoundTag saved = cannon.getUpdateTag();
         access.worldLifecycleManager$clearSubstitutions();
         cannon.handleUpdateTag(saved);
@@ -186,8 +186,13 @@ public final class WorldCondenserGameTests {
         helper.succeed();
     }
     public static final class SubstitutionProbe {
+        private final net.minecraft.server.level.ServerLevel level;
+        private final BlockPos position;
         int placed;
-        @net.minecraftforge.eventbus.api.SubscribeEvent public void placed(com.goodcontent.lineage.api.event.SchematicSubstitutionEvent event){placed++;}
+        SubstitutionProbe(net.minecraft.server.level.ServerLevel level, BlockPos position) { this.level = level; this.position = position; }
+        @net.minecraftforge.eventbus.api.SubscribeEvent public void placed(com.goodcontent.lineage.api.event.SchematicSubstitutionEvent event) {
+            if (event.level == level && event.position.equals(position)) placed++;
+        }
     }
     @GameTest(templateNamespace=PrestigeMod.MOD_ID,template="empty",timeoutTicks=100)
     public static void substitutedFlightPersistsAndAwardsOnlyOnPlacement(GameTestHelper helper){
@@ -197,11 +202,33 @@ public final class WorldCondenserGameTests {
         ((SchematicSubstitutionFlight)flight).worldLifecycleManager$provenance(provenance);
         var restored=com.simibubi.create.content.schematics.cannon.LaunchedItem.fromNBT(flight.serializeNBT(),helper.getLevel().holderLookup(net.minecraft.core.registries.Registries.BLOCK));
         helper.assertTrue(((SchematicSubstitutionFlight)restored).worldLifecycleManager$provenance().equals(provenance),"Flight lost rule author on restart");
-        var probe=new SubstitutionProbe();net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(probe);
+        var probe=new SubstitutionProbe(helper.getLevel(), pos);net.minecraftforge.common.MinecraftForge.EVENT_BUS.register(probe);
         try {
             restored.ticksRemaining=2;restored.update(helper.getLevel());helper.assertTrue(probe.placed==0,"In-flight substitute was awarded before placement");
             restored.ticksRemaining=0;restored.update(helper.getLevel());helper.assertTrue(probe.placed==1,"Real substituted placement did not emit evidence");
             restored.update(helper.getLevel());helper.assertTrue(probe.placed==1,"Repeated flight update emitted duplicate evidence");
+            for (String source : java.util.Arrays.asList(null, "Invalid Id!", "minecraft:cobblestone")) {
+                helper.getLevel().setBlockAndUpdate(pos, Blocks.AIR.defaultBlockState());
+                var bad = provenance.copy();
+                if (source == null) bad.remove("source"); else bad.putString("source", source);
+                var saved = flight.serializeNBT(); saved.put("WorldLifecycleSubstitution", bad);
+                var retry = com.simibubi.create.content.schematics.cannon.LaunchedItem.fromNBT(saved,
+                        helper.getLevel().holderLookup(net.minecraft.core.registries.Registries.BLOCK));
+                helper.assertTrue(((SchematicSubstitutionFlight) retry).worldLifecycleManager$provenance().isEmpty(), "Invalid saved metadata was retained");
+                retry.ticksRemaining = 0; retry.update(helper.getLevel());
+                helper.assertTrue(helper.getLevel().getBlockState(pos).is(Blocks.COBBLESTONE), "Invalid metadata suppressed the underlying placement");
+                helper.assertTrue(probe.placed == 1, "Invalid metadata emitted evidence");
+            }
+            var wet = net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED;
+            var fenceState = Blocks.OAK_FENCE.defaultBlockState().setValue(wet, true);
+            var adjusted = new com.simibubi.create.content.schematics.cannon.LaunchedItem.ForBlockState(pos.above(), pos,
+                    new net.minecraft.world.item.ItemStack(Blocks.OAK_FENCE), fenceState, null);
+            var fenceEvidence = provenance.copy(); fenceEvidence.putString("source", "minecraft:birch_fence"); fenceEvidence.putString("target", "minecraft:oak_fence");
+            ((SchematicSubstitutionFlight) adjusted).worldLifecycleManager$provenance(fenceEvidence);
+            adjusted.ticksRemaining = 0; adjusted.update(helper.getLevel());
+            var landed = helper.getLevel().getBlockState(pos);
+            helper.assertTrue(landed.is(Blocks.OAK_FENCE) && !landed.getValue(wet), "Create did not normalize the placed state");
+            helper.assertTrue(probe.placed == 2, "Property normalization suppressed evidence for the target block");
         } finally {net.minecraftforge.common.MinecraftForge.EVENT_BUS.unregister(probe);}
         helper.succeed();
     }

@@ -199,7 +199,6 @@ public final class PrestigeCoordinator {
         try {
             Path successorPath = PrestigeService.control(server).resolve("successor-request-v5.tsv");
             if (!PrestigeService.supportsPrestigeReset(server)) return;
-            PrestigeNetwork.tickSync(server);
             if (!Files.isRegularFile(successorPath)) return;
             PrestigeContracts.Successor successor = PrestigeContracts.readSuccessor(successorPath);
             PrestigePerks.Build perks = PrestigePerks.reset(server, successor);
@@ -278,7 +277,9 @@ public final class PrestigeCoordinator {
     public static void onServerTick(TickEvent.ServerTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
         MinecraftServer server = event.getServer();
+        SchematicannonSubstitutionNetwork.tick(server);
         if (!PrestigeService.supportsPrestigeReset(server)) return;
+        PrestigeNetwork.tickSync(server);
         tickLandingSearch(server);
         if (stopCountdown >= 0 && --stopCountdown <= 0) {
             stopCountdown = -1;
@@ -310,6 +311,8 @@ public final class PrestigeCoordinator {
 
     @SubscribeEvent
     public static void onServerStopping(ServerStoppingEvent event) {
+        PrestigeNetwork.cancelSync(event.getServer());
+        SchematicannonSubstitutionNetwork.stop(event.getServer());
         if (landingSearch != null && landingSearch.server == event.getServer()) cancelLandingSearch();
     }
 
@@ -340,6 +343,10 @@ public final class PrestigeCoordinator {
             if (PrestigeContracts.regularFileOrAbsent(successorHealthPath(server))) {
                 cancelLandingSearch();
                 outcome("prestige.landing_search", "cancelled", "health_already_published");
+                return;
+            }
+            if (result.landing() != null && !validLanding(active.level, result.landing().pos(), result.landing().resolvedBiome())) {
+                // The loaded column changed after the probe. Continue the same bounded search.
                 return;
             }
             landingSearch = null;
@@ -398,10 +405,10 @@ public final class PrestigeCoordinator {
                 freshDirectory(server.getWorldPath(LevelResource.PLAYER_ADVANCEMENTS_DIR)),
                 freshDirectory(server.getWorldPath(LevelResource.PLAYER_STATS_DIR)), server.getPlayerCount());
         LandingResult confirmed = null;
-        if (landing != null && unpublished && selectedBiomeMatches(level, landing.pos(), landing.resolvedBiome())) {
+        if (landing != null && unpublished && validLanding(level, landing.pos(), landing.resolvedBiome())) {
             configureSuccessorSpawn(server, level, landing.pos());
             BlockPos finalFeet = level.getSharedSpawnPos();
-            if (finalFeet.equals(landing.pos()) && selectedBiomeMatches(level, finalFeet, landing.resolvedBiome())) {
+            if (finalFeet.equals(landing.pos()) && validLanding(level, finalFeet, landing.resolvedBiome())) {
                 confirmed = new LandingResult(finalFeet, landing.resolvedBiome());
             }
         }
@@ -493,21 +500,49 @@ public final class PrestigeCoordinator {
         return column.atY(topBlockingY + 1);
     }
 
+    static net.minecraft.world.phys.AABB landingBody(BlockPos feet) {
+        return new net.minecraft.world.phys.AABB(feet.getX() + 0.2, feet.getY(), feet.getZ() + 0.2,
+                feet.getX() + 0.8, feet.getY() + 1.8, feet.getZ() + 0.8);
+    }
+
+    static boolean insideLandingBorder(net.minecraft.world.phys.AABB body, double minX, double minZ, double maxX, double maxZ) {
+        return body.minX >= minX && body.maxX <= maxX && body.minZ >= minZ && body.maxZ <= maxZ;
+    }
+
+    private static boolean insideLandingBorder(ServerLevel level, BlockPos feet) {
+        var border = level.getWorldBorder();
+        return insideLandingBorder(landingBody(feet), border.getMinX(), border.getMinZ(), border.getMaxX(), border.getMaxZ());
+    }
+
     private static boolean safeSpawnFeet(ServerLevel level, BlockPos feet) {
-        if (!level.getWorldBorder().isWithinBounds(feet)) return false;
+        if (feet.getY() <= level.getMinBuildHeight() || (long) feet.getY() + 1 >= level.getMaxBuildHeight()
+                || !insideLandingBorder(level, feet) || !level.hasChunkAt(feet)) return false;
         BlockPos floor = feet.below(), head = feet.above();
-        return level.getBlockState(floor).isFaceSturdy(level, floor, net.minecraft.core.Direction.UP)
-                && level.getFluidState(feet).isEmpty() && level.getFluidState(head).isEmpty()
-                && level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()
-                && level.getBlockState(head).getCollisionShape(level, head).isEmpty();
+        var support = level.getBlockState(floor);
+        return support.isFaceSturdy(level, floor, net.minecraft.core.Direction.UP)
+                && safeLandingMaterial(support) && safeLandingMaterial(level.getBlockState(feet))
+                && safeLandingMaterial(level.getBlockState(head)) && level.noCollision(landingBody(feet));
+    }
+
+    static boolean safeLandingMaterial(net.minecraft.world.level.block.state.BlockState state) {
+        var block = state.getBlock();
+        return state.getFluidState().isEmpty() && block != net.minecraft.world.level.block.Blocks.WATER
+                && block != net.minecraft.world.level.block.Blocks.LAVA && !(block instanceof net.minecraft.world.level.block.CampfireBlock)
+                && !(block instanceof net.minecraft.world.level.block.BaseFireBlock)
+                && block != net.minecraft.world.level.block.Blocks.MAGMA_BLOCK
+                && block != net.minecraft.world.level.block.Blocks.CACTUS
+                && block != net.minecraft.world.level.block.Blocks.POWDER_SNOW
+                && block != net.minecraft.world.level.block.Blocks.SWEET_BERRY_BUSH
+                && block != net.minecraft.world.level.block.Blocks.WITHER_ROSE
+                && block != net.minecraft.world.level.block.Blocks.POINTED_DRIPSTONE;
     }
 
     static boolean selectedBiomeMatchesFinalFeet(String selectedBiome, String actualBiome) {
         return selectedBiome != null && selectedBiome.equals(actualBiome);
     }
 
-    private static boolean selectedBiomeMatches(ServerLevel level, BlockPos feet, String selectedBiome) {
-        return selectedBiomeMatchesFinalFeet(selectedBiome, biomeId(level, feet));
+    private static boolean validLanding(ServerLevel level, BlockPos feet, String selectedBiome) {
+        return safeSpawnFeet(level, feet) && selectedBiomeMatchesFinalFeet(selectedBiome, biomeId(level, feet));
     }
 
     private static String biomeId(ServerLevel level, BlockPos feet) {
@@ -623,18 +658,21 @@ public final class PrestigeCoordinator {
         }
 
         private boolean requestNextSurface() {
-            if (surfaceProbe == null || surfaceOffsetIndex >= SURFACE_OFFSETS.length * SURFACE_OFFSETS.length) {
-                return false;
+            if (surfaceProbe == null) return false;
+            while (surfaceOffsetIndex < SURFACE_OFFSETS.length * SURFACE_OFFSETS.length) {
+                int xOffset = SURFACE_OFFSETS[surfaceOffsetIndex / SURFACE_OFFSETS.length];
+                int zOffset = SURFACE_OFFSETS[surfaceOffsetIndex % SURFACE_OFFSETS.length];
+                surfaceOffsetIndex++;
+                var candidate = new BlockPos(surfaceProbe.x() + xOffset, 0, surfaceProbe.z() + zOffset);
+                if (!insideLandingBorder(level, candidate)) continue;
+                pendingSurface = candidate;
+                ChunkPos chunk = new ChunkPos(pendingSurface);
+                pendingChunk = LandingChunkRequests.offServerThread(() ->
+                        level.getChunkSource().getChunkFuture(chunk.x, chunk.z, ChunkStatus.FULL, true))
+                        .thenApply(either -> either.left().orElse(null));
+                return true;
             }
-            int xOffset = SURFACE_OFFSETS[surfaceOffsetIndex / SURFACE_OFFSETS.length];
-            int zOffset = SURFACE_OFFSETS[surfaceOffsetIndex % SURFACE_OFFSETS.length];
-            surfaceOffsetIndex++;
-            pendingSurface = new BlockPos(surfaceProbe.x() + xOffset, 0, surfaceProbe.z() + zOffset);
-            ChunkPos chunk = new ChunkPos(pendingSurface);
-            pendingChunk = LandingChunkRequests.offServerThread(() ->
-                    level.getChunkSource().getChunkFuture(chunk.x, chunk.z, ChunkStatus.FULL, true))
-                    .thenApply(either -> either.left().orElse(null));
-            return true;
+            return false;
         }
 
         private void cancel() {

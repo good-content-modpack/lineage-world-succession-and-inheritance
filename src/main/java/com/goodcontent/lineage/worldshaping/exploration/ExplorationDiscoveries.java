@@ -36,6 +36,20 @@ public final class ExplorationDiscoveries extends SavedData {
     public void recordEntry(String id) {
         if (ALLOWED.contains(id) && entered.add(id)) setDirty();
     }
+    boolean complete() { return entered.size() == ALLOWED.size(); }
+    boolean recordMissing(java.util.function.Function<String, OptionalEntry> inspect) {
+        boolean settled = true;
+        for (String id : ALLOWED) {
+            if (entered.contains(id)) continue;
+            switch (inspect.apply(id)) {
+                case INSIDE -> recordEntry(id);
+                case UNAVAILABLE -> settled = false;
+                case OUTSIDE -> { }
+            }
+        }
+        return settled;
+    }
+    enum OptionalEntry { INSIDE, OUTSIDE, UNAVAILABLE }
     @Override public CompoundTag save(CompoundTag tag) {
         ListTag list = new ListTag();
         entered.stream().sorted().forEach(id -> list.add(StringTag.valueOf(id)));

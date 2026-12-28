@@ -32,10 +32,18 @@ import net.minecraftforge.registries.ForgeRegistries;
 /** Server-authoritative exploration. Request NBT selects an ID only; no client coordinates are read. */
 public final class ExplorationEffects {
     private static boolean registered;
-    private static long surveyTick = Long.MIN_VALUE;
-    private static int remainingProbes;
-    private static final Map<UUID, Survey> SURVEYS = new HashMap<>();
-    private static final Map<UUID, Long> NEXT_SURVEY = new HashMap<>(), NEXT_MAP = new HashMap<>();
+    private static final Map<MinecraftServer, Runtime> RUNTIMES = new java.util.concurrent.ConcurrentHashMap<>();
+    private record EntryLocation(ResourceKey<Level> dimension, BlockPos position) {}
+    private record MapSearch(ServerPlayer owner, ServerLevel level, String id, long deadline,
+                             BoundedStructureSearch.Cursor<Pair<BlockPos, Holder<Structure>>> cursor) {}
+    private static final class Runtime {
+        final Map<UUID, EntryLocation> lastEntryChecks = new HashMap<>();
+        final LinkedHashMap<UUID, Survey> surveys = new LinkedHashMap<>();
+        final LinkedHashMap<UUID, MapSearch> maps = new LinkedHashMap<>();
+        final ExplorationAdmission.Deadlines<UUID> nextSurvey = new ExplorationAdmission.Deadlines<>(40);
+        final ExplorationAdmission.Deadlines<UUID> nextMap = new ExplorationAdmission.Deadlines<>(200);
+    }
+    private static Runtime runtime(MinecraftServer server) { return RUNTIMES.computeIfAbsent(server, ignored -> new Runtime()); }
     private static final Map<String, Set<String>> FONT_MARKETS = Map.of(
             "renewal", Set.of("aether", "bumblezone"), "control", Set.of("nether"),
             "impact", Set.of("nether"), "work", Set.of("ratlantis"), "endurance", Set.of("ratlantis"),
@@ -45,6 +53,7 @@ public final class ExplorationEffects {
         if (registered) return;
         registered = true;
         MinecraftForge.EVENT_BUS.addListener(ExplorationEffects::tick);
+        MinecraftForge.EVENT_BUS.addListener(ExplorationEffects::serverTick);
         MinecraftForge.EVENT_BUS.addListener(ExplorationEffects::logout);
         MinecraftForge.EVENT_BUS.addListener(ExplorationEffects::stopped);
     }
@@ -64,41 +73,70 @@ public final class ExplorationEffects {
     }
     private static void tick(TickEvent.PlayerTickEvent event) {
         if (event.phase != TickEvent.Phase.END || !(event.player instanceof ServerPlayer player)) return;
-        if (player.tickCount % 20 == 0) recordEntry(player);
-        if (player.isUsingItem() && player.getUseItem().is(Items.SPYGLASS)
-                && WorldAxiomService.has(player.server, "prospectors_eye")) beginSurvey(player);
-        Survey survey = SURVEYS.get(player.getUUID());
-        if (survey != null) {
-            if (!player.serverLevel().dimension().equals(survey.dimension)
-                    || player.blockPosition().distSqr(survey.origin) > 16
-                    || !player.isUsingItem() || !player.getUseItem().is(Items.SPYGLASS)
-                    || !WorldAxiomService.has(player.server, "prospectors_eye")) SURVEYS.remove(player.getUUID());
-            else {
-                long now = player.server.overworld().getGameTime();
-                if (surveyTick != now) { surveyTick = now; remainingProbes = 2048; }
-                boolean complete = survey.advance(player, remainingProbes);
-                remainingProbes -= survey.lastProbes;
-                if (complete) SURVEYS.remove(player.getUUID());
-            }
-        }
+        Runtime work = runtime(player.server);
+        ExplorationDiscoveries discoveries = ExplorationDiscoveries.get(player.server);
+        if (!discoveries.complete()) {
+            EntryLocation current = new EntryLocation(player.level().dimension(), player.blockPosition());
+            if (!current.equals(work.lastEntryChecks.get(player.getUUID())) && recordEntry(player, discoveries))
+                work.lastEntryChecks.put(player.getUUID(), current);
+        } else if (!work.lastEntryChecks.isEmpty()) work.lastEntryChecks.clear();
+        if (!usingSpyglass(player)) work.surveys.remove(player.getUUID());
+        else if (WorldAxiomService.has(player.server, "prospectors_eye")) beginSurvey(player);
     }
-    static void recordEntry(ServerPlayer player) {
+    private static boolean usingSpyglass(ServerPlayer player) {
+        return player.isUsingItem() && player.getUseItem().is(Items.SPYGLASS);
+    }
+    private static void serverTick(TickEvent.ServerTickEvent event) {
+        if (event.phase != TickEvent.Phase.END) return;
+        MinecraftServer server = event.getServer();
+        Runtime work = RUNTIMES.get(server);
+        if (work == null) return;
+        long now = server.overworld().getGameTime();
+        work.nextMap.expire(now); work.nextSurvey.expire(now);
+        tickMapSearches(server, work, now);
+        ExplorationAdmission.surveyTick(work.surveys, 2048, (id, survey, remaining) -> {
+            ServerPlayer player = server.getPlayerList().getPlayer(id);
+            if (player == null || !usingSpyglass(player) || !player.level().dimension().equals(survey.dimension)
+                    || player.blockPosition().distSqr(survey.origin) > 16
+                    || !WorldAxiomService.has(server, "prospectors_eye")) return new ExplorationAdmission.Slice(0, true);
+            boolean complete = survey.advance(player, remaining);
+            return new ExplorationAdmission.Slice(survey.lastProbes, complete);
+        });
+    }
+    static void recordEntry(ServerPlayer player) { recordEntry(player, ExplorationDiscoveries.get(player.server)); }
+    private static boolean recordEntry(ServerPlayer player, ExplorationDiscoveries discoveries) {
+        if (discoveries.complete()) return true;
         ServerLevel level = player.serverLevel();
+        BlockPos pos = player.blockPosition();
         // A structure reference or a nearby bounding box is not entry: require a containing native piece.
-        if (!level.hasChunkAt(player.blockPosition())) return;
+        var chunks = level.getChunkSource();
+        var here = chunks.getChunkNow(pos.getX() >> 4, pos.getZ() >> 4);
+        if (here == null) return false;
         Registry<Structure> registry = level.registryAccess().registryOrThrow(Registries.STRUCTURE);
-        for (String id : ExplorationDiscoveries.ALLOWED) {
+        return discoveries.recordMissing(id -> {
             Structure structure = registry.get(new ResourceLocation(id));
-            if (structure != null && level.structureManager().getStructureWithPieceAt(player.blockPosition(), structure).isValid())
-                ExplorationDiscoveries.get(player.server).recordEntry(id);
-        }
+            if (structure == null) return ExplorationDiscoveries.OptionalEntry.OUTSIDE;
+            boolean unresolved = false;
+            for (var references = here.getReferencesForStructure(structure).iterator(); references.hasNext(); ) {
+                var origin = new net.minecraft.world.level.ChunkPos(references.nextLong());
+                var loaded = chunks.getChunkNow(origin.x, origin.z);
+                if (loaded == null) { unresolved = true; continue; }
+                var start = loaded.getStartForStructure(structure);
+                if (start != null && start.isValid()) for (var piece : start.getPieces()) {
+                    if (piece.getBoundingBox().isInside(pos)) return ExplorationDiscoveries.OptionalEntry.INSIDE;
+                }
+            }
+            return unresolved ? ExplorationDiscoveries.OptionalEntry.UNAVAILABLE : ExplorationDiscoveries.OptionalEntry.OUTSIDE;
+        });
     }
     private static boolean mapAdmission(ServerPlayer player) {
         long now = player.server.overworld().getGameTime();
-        if (now < NEXT_MAP.getOrDefault(player.getUUID(), Long.MIN_VALUE)) return false;
-        NEXT_MAP.put(player.getUUID(), now + 200);
         if (player.getInventory().getFreeSlot() < 0) { tell(player, "A free inventory slot is required."); return false; }
-        return true;
+        var cooldown = runtime(player.server).nextMap;
+        if (cooldown.admit(player.getUUID(), now)) return true;
+        long remaining = cooldown.remaining(player.getUUID(), now);
+        tell(player, "Survey on cooldown. Try again in " + ((remaining + 19) / 20) + "s.");
+        return false;
     }
     private static void structureMap(ServerPlayer player, String id) {
         Set<String> inherited = ExplorationDiscoveries.readIds(WorldAxiomService.configuration(player.server, "cartographers_memory"));
@@ -106,18 +144,58 @@ public final class ExplorationEffects {
         if (id.equals("minecraft:fortress") ? player.level().dimension() != Level.NETHER : player.level().dimension() != Level.OVERWORLD) {
             tell(player, "Visit the structure's native dimension first."); return;
         }
-        if (!has(player, Items.PAPER, 8) || !has(player, Items.COMPASS, 1) || !mapAdmission(player)) return;
+        Runtime work = runtime(player.server);
+        if (work.maps.containsKey(player.getUUID())) { tell(player, "Your survey is still in progress."); return; }
+        if (work.maps.size() >= 8) { tell(player, "Survey queue is busy. Try again shortly."); return; }
+        if (!hasMapMaterials(player) || !mapAdmission(player)) return;
         ServerLevel level = player.serverLevel();
         Holder<Structure> structure = level.registryAccess().registryOrThrow(Registries.STRUCTURE)
                 .getHolderOrThrow(ResourceKey.create(Registries.STRUCTURE, new ResourceLocation(id)));
-        Pair<BlockPos, Holder<Structure>> found;
-        try { found = BoundedStructureSearch.find(level, structure, player.blockPosition()); }
+        BlockPos origin = player.blockPosition();
+        BoundedStructureSearch.Cursor<Pair<BlockPos, Holder<Structure>>> cursor;
+        try { cursor = BoundedStructureSearch.begin(level, structure, origin); }
         catch (IllegalStateException unsupported) { tell(player, unsupported.getMessage() + "; no materials consumed."); return; }
-        if (found == null) { tell(player, "No matching structure within 64 chunks. No materials consumed."); return; }
-        ItemStack map = MapItem.create(level, found.getFirst().getX(), found.getFirst().getZ(), (byte) 2, true, true);
-        MapItemSavedData.addTargetDecoration(map, found.getFirst(), "+", MapDecoration.Type.TARGET_X);
-        map.setHoverName(Component.literal("Inherited survey: " + id));
-        deliver(player, map, new ItemStack(Items.PAPER, 8), new ItemStack(Items.COMPASS));
+        if (cursor == null) { tell(player, "No matching structure within 64 chunks. No materials consumed."); return; }
+        work.maps.put(player.getUUID(), new MapSearch(player, level, id,
+                player.server.overworld().getGameTime() + 600L, cursor));
+        tell(player, "Inherited survey queued; no materials consumed yet.");
+    }
+
+    private static boolean hasMapMaterials(ServerPlayer player) {
+        return has(player, Items.PAPER, 8) && has(player, Items.COMPASS, 1);
+    }
+
+    private static void tickMapSearches(MinecraftServer server, Runtime work, long now) {
+        ExplorationAdmission.surveyTick(work.maps, 2, (id, job, ignored) -> {
+            ServerPlayer player = server.getPlayerList().getPlayer(id);
+            if (player != job.owner()) return new ExplorationAdmission.Slice(0, true);
+            boolean cancelled = player.serverLevel() != job.level() || now >= job.deadline() ||
+                    !WorldAxiomService.has(server, "cartographers_memory") ||
+                    !ExplorationDiscoveries.readIds(WorldAxiomService.configuration(server, "cartographers_memory")).contains(job.id());
+            if (cancelled) {
+                tell(player, "Inherited survey interrupted; no materials consumed.");
+                return new ExplorationAdmission.Slice(0, true);
+            }
+            try {
+                job.cursor().step(128, 1); // At most 256 placement tests and two native locates globally per tick.
+            } catch (RuntimeException failed) {
+                com.mojang.logging.LogUtils.getLogger().warn("Inherited survey failed for {}", job.id(), failed);
+                tell(player, "Inherited survey could not finish; no materials consumed.");
+                return new ExplorationAdmission.Slice(1, true);
+            }
+            if (!job.cursor().complete()) return new ExplorationAdmission.Slice(1, false);
+            var found = job.cursor().result();
+            if (found == null) tell(player, "No matching structure within 64 chunks. No materials consumed.");
+            else if (!hasMapMaterials(player) || player.getInventory().getFreeSlot() < 0)
+                tell(player, "Survey finished, but a free slot, 8 paper and a compass are required. No materials consumed.");
+            else {
+                ItemStack map = MapItem.create(job.level(), found.getFirst().getX(), found.getFirst().getZ(), (byte) 2, true, true);
+                MapItemSavedData.addTargetDecoration(map, found.getFirst(), "+", MapDecoration.Type.TARGET_X);
+                map.setHoverName(Component.literal("Inherited survey: " + job.id()));
+                deliver(player, map, new ItemStack(Items.PAPER, 8), new ItemStack(Items.COMPASS));
+            }
+            return new ExplorationAdmission.Slice(1, true);
+        });
     }
     private static void fontMap(ServerPlayer player, String currency) {
         Set<String> allowed = FONT_MARKETS.get(currency);
@@ -149,17 +227,23 @@ public final class ExplorationEffects {
         player.getInventory().setChanged(); player.inventoryMenu.broadcastChanges();
     }
     private static void beginSurvey(ServerPlayer player) {
+        if (!usingSpyglass(player)) return;
+        Runtime work = runtime(player.server);
         long now = player.server.overworld().getGameTime(); UUID id = player.getUUID();
-        if (SURVEYS.containsKey(id) || now < NEXT_SURVEY.getOrDefault(id, Long.MIN_VALUE)) return;
-        if (!player.isUsingItem() || !player.getUseItem().is(Items.SPYGLASS)) return;
-        NEXT_SURVEY.put(id, now + 40);
-        try { SURVEYS.put(id, new Survey(player, ExplorationNative.surfaceSamples())); }
+        if (work.surveys.containsKey(id) || !work.nextSurvey.admit(id, now)) return;
+        try { work.surveys.put(id, new Survey(player, ExplorationNative.surfaceSamples())); }
         catch (LinkageError failure) { tell(player, "Native surface sample registry unavailable."); }
     }
     private static void logout(PlayerEvent.PlayerLoggedOutEvent event) {
-        UUID id = event.getEntity().getUUID(); SURVEYS.remove(id); NEXT_SURVEY.remove(id); NEXT_MAP.remove(id);
+        if (!(event.getEntity() instanceof ServerPlayer player)) return;
+        Runtime work = RUNTIMES.get(player.server);
+        if (work == null) return;
+        work.surveys.remove(player.getUUID());
+        work.maps.remove(player.getUUID());
+        work.lastEntryChecks.remove(player.getUUID());
+        // Keep unexpired admission deadlines for the same account across connections.
     }
-    private static void stopped(ServerStoppedEvent event) { SURVEYS.clear(); NEXT_SURVEY.clear(); NEXT_MAP.clear(); surveyTick = Long.MIN_VALUE; remainingProbes = 0; }
+    private static void stopped(ServerStoppedEvent event) { RUNTIMES.remove(event.getServer()); }
     private static void tell(ServerPlayer player, String text) { player.sendSystemMessage(Component.literal(text)); }
     private static final class Survey {
         final BlockPos origin; final ResourceKey<Level> dimension; final Set<Block> samples;
@@ -172,6 +256,7 @@ public final class ExplorationEffects {
                 int n = cursor++, dx = n % 33 - 16, dz = n / 33 % 33 - 16, dy = n / (33 * 33) - 4;
                 if (dx * dx + dz * dz > 256) continue;
                 BlockPos pos = origin.offset(dx, dy, dz);
+                if (!ExplorationAdmission.inSurfaceRange(player.blockPosition(), pos)) continue;
                 if (level.getChunkSource().getChunkNow(pos.getX() >> 4, pos.getZ() >> 4) == null) continue;
                 Block sample = level.getBlockState(pos).getBlock();
                 if (!samples.contains(sample)) continue;

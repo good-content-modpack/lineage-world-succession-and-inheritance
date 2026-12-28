@@ -1,7 +1,7 @@
 package com.goodcontent.lineage;
 
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileAlreadyExistsException;
@@ -17,16 +17,18 @@ import static org.junit.jupiter.api.Assertions.*;
 
 /** Pure public-contract controls; not a Minecraft, reset, cold-boot or native acceptance test. */
 class PrestigeActivePerksContractTest {
-    private static final Path TEMP_ROOT = Path.of("/home/dev/.tmp");
     private static final List<String> KEYS = List.of("lineage", "generation", "perks");
     private static final String MAGIC = "BC_PRESTIGE_PERKS_V2";
     private static final PrestigeContracts.Lineage LINEAGE = new PrestigeContracts.Lineage("lineage-neutral-control", 23, 23);
-    private Path temp;
+    @TempDir Path temp;
 
-    @BeforeEach void createExplicitLabTemporaryDirectory() throws IOException {
-        if (!Files.isDirectory(TEMP_ROOT)) throw new IOException("explicit workspace test temporary root is missing");
-        // Retain each isolated fixture for diagnosis; never use the system /tmp or a runtime/world.
-        temp = Files.createTempDirectory(TEMP_ROOT, "neutral-active-codec-junit-").toAbsolutePath();
+    @Test void unsupportedDirectoryForceDoesNotPublishOrStageNeutralState() throws Exception {
+        var target = temp.resolve("neutral.tsv");
+        var unavailable = new java.nio.file.AccessDeniedException(temp.toString());
+        assertSame(unavailable, assertThrows(IOException.class, () ->
+                PrestigeActivePerksContract.writeNeutral(target, LINEAGE, parent -> { throw unavailable; })));
+        assertFalse(Files.exists(target));
+        assertNoPartial();
     }
 
     @Test void exactNeutralBytesAndTypedPublicReadbacksBindActualPublicLineage() throws Exception {
@@ -97,16 +99,16 @@ class PrestigeActivePerksContractTest {
 
     @Test void symlinkDanglingDirectoryAndSymlinkParentTargetsAreRefused() throws Exception {
         Path sentinel = write("referent", "UNCHANGED\n");
-        Path link = temp.resolve("link"); Files.createSymbolicLink(link, sentinel);
+        Path link = temp.resolve("link"); FixtureLinks.create(link, sentinel);
         assertThrows(IOException.class, () -> PrestigeActivePerksContract.writeNeutral(link, LINEAGE));
         assertTrue(Files.isSymbolicLink(link)); assertEquals("UNCHANGED\n", Files.readString(sentinel));
         Path absent = temp.resolve("absent");
-        Path dangling = temp.resolve("dangling"); Files.createSymbolicLink(dangling, absent);
+        Path dangling = temp.resolve("dangling"); FixtureLinks.create(dangling, absent);
         assertThrows(IOException.class, () -> PrestigeActivePerksContract.writeNeutral(dangling, LINEAGE));
         assertTrue(Files.isSymbolicLink(dangling)); assertFalse(Files.exists(absent));
         Path directory = temp.resolve("directory"); Files.createDirectory(directory);
         assertThrows(FileAlreadyExistsException.class, () -> PrestigeActivePerksContract.writeNeutral(directory, LINEAGE));
-        Path parentLink = temp.resolve("parent-link"); Files.createSymbolicLink(parentLink, directory);
+        Path parentLink = temp.resolve("parent-link"); FixtureLinks.create(parentLink, directory);
         assertThrows(IOException.class, () -> PrestigeActivePerksContract.writeNeutral(parentLink.resolve("contract"), LINEAGE));
         assertFalse(Files.exists(directory.resolve("contract")));
         assertNoPartial();

@@ -277,13 +277,14 @@ public final class AxiomDisabledNativeTests {
         }
         @Override public void close() throws Exception {
             List<Throwable> failures = new ArrayList<>();
-            try {
-                if (actor != null) {
-                    actor.closeContainer();
-                    if (server.getPlayerList().getPlayer(uuid) == actor) server.getPlayerList().remove(actor);
-                    actor.discard();
-                }
-            } catch (Throwable error) { failures.add(error); }
+            if (actor != null) {
+                try { if (actor.connection != null) actor.closeContainer(); }
+                catch (Throwable error) { failures.add(error); }
+                try { if (server.getPlayerList().getPlayer(uuid) == actor) server.getPlayerList().remove(actor); }
+                catch (Throwable error) { failures.add(error); }
+                try { actor.discard(); }
+                catch (Throwable error) { failures.add(error); }
+            }
             try { if (opAdded) server.getPlayerList().getOps().remove(new GameProfile(uuid, "AxiomDisabledOp")); }
             catch (Throwable error) { failures.add(error); }
             try { if (channel != null) channel.finishAndReleaseAll(); }
@@ -298,8 +299,10 @@ public final class AxiomDisabledNativeTests {
                             "Owned block restoration failed at " + position);
                 } catch (Throwable error) { failures.add(error); }
             }
-            for (Path path : actorFiles) try { Files.deleteIfExists(path); }
-            catch (Throwable error) { failures.add(error); }
+            if (server.getPlayerList().getPlayer(uuid) == null && level.getEntity(uuid) == null) {
+                for (Path path : actorFiles) try { Files.deleteIfExists(path); }
+                catch (Throwable error) { failures.add(error); }
+            } else failures.add(new IllegalStateException("Fixture UUID still present; owned actor files retained"));
             try {
                 check(server.getPlayerList().getPlayer(uuid) == null && level.getEntity(uuid) == null, "Owned actor still present after cleanup");
                 neutral(server);
@@ -369,8 +372,7 @@ public final class AxiomDisabledNativeTests {
             var left = before.get(i); var right = after.get(i);
             if (sameTag(left, right)) continue;
             if (left instanceof CompoundTag l && right instanceof CompoundTag r)
-                changed.add("index=" + i + " keys=" + changedKeys(l, r)
-                        + " attribute_names=" + l.getString("Name") + "->" + r.getString("Name"));
+                changed.add("index=" + i + " keys=" + changedKeys(l, r));
             else changed.add("index=" + i); // never print arbitrary tag values
         }
         return changed.toString();

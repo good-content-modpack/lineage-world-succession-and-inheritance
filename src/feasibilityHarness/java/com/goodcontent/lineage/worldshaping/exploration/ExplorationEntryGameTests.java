@@ -46,10 +46,13 @@ public final class ExplorationEntryGameTests {
             ExplorationEffects.recordEntry(player);
             helper.assertTrue(ExplorationDiscoveries.readIds(ExplorationEffects.discoveries(server)).contains("minecraft:mineshaft"),
                     "Entering a real native containing piece must save the whitelisted ID");
-            helper.succeed();
         } finally {
-            chunk.setStartForStructure(structure, previousStart == null ? StructureStart.INVALID_START : previousStart);
+            var restored = new java.util.HashMap<>(chunk.getAllStarts());
+            if (previousStart == null) restored.remove(structure); else restored.put(structure, previousStart);
+            chunk.setAllStarts(restored);
             chunk.setAllReferences(previousReferences);
         }
+        helper.assertTrue(chunk.getStartForStructure(structure) == previousStart, "Restore the exact previous structure start or absence");
+        helper.succeed();
     }
 }

@@ -71,6 +71,7 @@ public final class PrestigePerks {
             perks = perks.isEmpty() ? EnumSet.noneOf(Perk.class) : EnumSet.copyOf(perks);
             biomes = biomes == null ? List.of() : List.copyOf(biomes);
         }
+        @Override public EnumSet<Perk> perks() { return perks.clone(); }
         public long targetGeneration() { return Math.addExact(baseGeneration, 1); }
         public int budget() { return (int) Math.min(MAX_POINTS, targetGeneration()); }
         public boolean has(Perk perk) { return perks.contains(perk); }
@@ -117,10 +118,13 @@ public final class PrestigePerks {
 
     public static Build draft(MinecraftServer server) throws IOException {
         PrestigeService.requirePrestigeReset(server);
-        PrestigeContracts.Lineage lineage = PrestigeService.lineage(server);
-        Path path = draftPath(server);
+        return draft(draftPath(server), activePath(server), PrestigeService.lineage(server));
+    }
+
+    static Build draft(Path path, Path active, PrestigeContracts.Lineage lineage) throws IOException {
+        PrestigeService.validateUserArgument(() -> PrestigeContracts.requireResetBase(lineage.generation()));
         if (PrestigeContracts.regularFileOrAbsent(path)) return readBuild(path, DRAFT_MAGIC, lineage, lineage.generation(), false);
-        return new Build(lineage.lineageId(), lineage.generation(), readActive(server, lineage), List.of());
+        return new Build(lineage.lineageId(), lineage.generation(), readActive(active, lineage), List.of());
     }
 
     public static Build staged(MinecraftServer server) throws IOException {
@@ -167,7 +171,7 @@ public final class PrestigePerks {
         requireEditable(server);
         Build current = draft(server);
         Perk perk = requestedPerk(id);
-        EnumSet<Perk> selected = current.perks().clone();
+        EnumSet<Perk> selected = current.perks();
         if (selected.contains(perk)) {
             selected.remove(perk);
             try { validatePaidSet(selected, current.budget()); }
@@ -179,6 +183,7 @@ public final class PrestigePerks {
         }
         writeBuild(draftPath(server), DRAFT_MAGIC, new Build(current.lineageId(), current.baseGeneration(),
                 selected, current.biomes()), null);
+        PrestigeNetwork.invalidateState(server);
     }
 
     public static void allocate(MinecraftServer server, String id) throws IOException {
@@ -210,8 +215,8 @@ public final class PrestigePerks {
         validateBuild(server, build);
         return build;
     }
-    static void writeReset(MinecraftServer server, Build build, String transaction) throws IOException {
-        writeBuild(resetPath(server), RESET_MAGIC, build, transaction);
+    static byte[] resetBytes(Build build, String transaction) {
+        return PrestigeContracts.contractBytes(buildLines(RESET_MAGIC, build, transaction));
     }
     static String installedResetTransaction(MinecraftServer server) throws IOException {
         Path path = resetPath(server);
@@ -222,7 +227,7 @@ public final class PrestigePerks {
         return transaction;
     }
     static void confirmReset(MinecraftServer server, Build build, String transaction) throws IOException {
-        DurableControlFile.confirm(resetPath(server), PrestigeContracts.contractBytes(buildLines(RESET_MAGIC, build, transaction)));
+        DurableControlFile.confirm(resetPath(server), resetBytes(build, transaction));
     }
 
     public static void writeHealth(MinecraftServer server, PrestigeContracts.Successor successor, Build build,
@@ -302,13 +307,16 @@ public final class PrestigePerks {
         Path control = PrestigeService.control(server);
         PrestigeService.requireUncommitted(control);
         if (PrestigeContracts.regularFileOrAbsent(stagedPath(server))
-                || PrestigeContracts.regularFileOrAbsent(control.resolve("staged-request-v5.tsv"))) {
+                || PrestigeContracts.regularFileOrAbsent(control.resolve("staged-request-v5.tsv")) || PrestigeService.hasCommitIntent(server)) {
             throw new PrestigeService.Rejected("perk build is locked by a staged reset");
         }
     }
 
     private static EnumSet<Perk> readActive(MinecraftServer server, PrestigeContracts.Lineage lineage) throws IOException {
-        Path path = activePath(server);
+        return readActive(activePath(server), lineage);
+    }
+
+    private static EnumSet<Perk> readActive(Path path, PrestigeContracts.Lineage lineage) throws IOException {
         if (!PrestigeContracts.regularFileOrAbsent(path)) {
             if (lineage.generation() == 0) return EnumSet.noneOf(Perk.class);
             throw new IllegalStateException("active perk state is missing for a prestiged lineage");

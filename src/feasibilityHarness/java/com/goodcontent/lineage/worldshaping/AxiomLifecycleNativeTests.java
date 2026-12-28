@@ -5,6 +5,7 @@ import com.goodcontent.lineage.PrestigeRegistry;
 import com.goodcontent.lineage.PrestigeService;
 import com.goodcontent.lineage.WorldCondenserAssembly;
 import com.goodcontent.lineage.WorldCondenserMenu;
+import com.goodcontent.lineage.feasibility.FixtureProfileCache;
 import com.goodcontent.lineage.feasibility.LifecycleFixtureGuard;
 import com.goodcontent.lineage.worldshaping.inheritance.InheritanceAdapters;
 import com.google.gson.JsonArray;
@@ -108,6 +109,8 @@ public final class AxiomLifecycleNativeTests {
         final Map<BlockPos, BlockState> blocks = new LinkedHashMap<>();
         final Map<BlockPos, CompoundTag> blockEntities = new LinkedHashMap<>();
         final List<FakePlayer> players = new ArrayList<>();
+        final List<GameProfile> admittedProfiles = new ArrayList<>();
+        final FixtureProfileCache profileCache;
         final List<EmbeddedChannel> channels = new ArrayList<>();
         final List<UUID> entities = new ArrayList<>();
         final List<String> phases = new ArrayList<>();
@@ -132,8 +135,9 @@ public final class AxiomLifecycleNativeTests {
             LifecycleFixtureGuard.requireOwnedPath(disposableRoot, evidenceRoot);
             originalControlFiles = treeFiles(control);
             for (Path p : originalControlFiles) remember(p);
-            for (Path p : List.of(snapshot, journal, projection, lineagePath, server.getPlayerList().getOps().getFile().toPath(),
-                    server.getServerDirectory().toPath().resolve("usercache.json"))) remember(p);
+            Path cacheFile = server.getServerDirectory().toPath().resolve("usercache.json");
+            for (Path p : List.of(snapshot, journal, projection, lineagePath, server.getPlayerList().getOps().getFile().toPath(), cacheFile)) remember(p);
+            profileCache = new FixtureProfileCache(server.getProfileCache(), cacheFile);
             // Include the entire deterministic entity-claim search region and assembly.
             for (BlockPos p : BlockPos.betweenClosed(condenser.offset(-10, -4, -10), condenser.offset(12, 3, 10))) {
                 BlockPos key = p.immutable(); blocks.put(key, level.getBlockState(key));
@@ -195,6 +199,8 @@ public final class AxiomLifecycleNativeTests {
                     "Public Forge login metadata before native PlayerList admission");
             connection.setProtocol(ConnectionProtocol.PLAY);
             channel.runPendingTasks(); channel.checkException();
+            profileCache.requireAbsent(profile);
+            admittedProfiles.add(profile); // native admission may cache the profile before a later hook throws
             server.getPlayerList().placeNewPlayer(connection, player);
             channel.runPendingTasks(); channel.checkException();
             check(server.getPlayerList().getPlayer(player.getUUID()) == player && player.connection != null
@@ -405,41 +411,70 @@ public final class AxiomLifecycleNativeTests {
 
         @Override public void close() throws IOException {
             if (!mutated) return;
-            IOException failure = null;
-            try {
-                for (FakePlayer player : players) {
+            mutated = false;
+            var cleanup = new com.goodcontent.lineage.feasibility.FixtureRestoration();
+            for (FakePlayer player : players) {
+                cleanup.attempt("remove owned player " + player.getUUID(), () -> {
                     if (server.getPlayerList().getPlayer(player.getUUID()) == player) server.getPlayerList().remove(player);
-                    server.getPlayerList().getOps().remove(player.getGameProfile());
-                }
-                for (EmbeddedChannel channel : channels) channel.finishAndReleaseAll();
-                for (UUID uuid : entities) { var entity = level.getEntity(uuid); if (entity != null) entity.discard(); }
-                AxiomClaims.clear(server); WorldAxiomService.clear(server); Files.deleteIfExists(snapshot);
-                // Restore native block states and BE data while no synthetic active laws are cached.
-                for (var entry : blocks.entrySet()) level.setBlock(entry.getKey(), entry.getValue(), 3);
-                for (var entry : blockEntities.entrySet()) { BlockEntity be = level.getBlockEntity(entry.getKey()); if (be != null) { be.load(entry.getValue()); be.setChanged(); } }
+                });
+                cleanup.attempt("revoke owned operator " + player.getUUID(), () -> server.getPlayerList().getOps().remove(player.getGameProfile()));
+            }
+            for (EmbeddedChannel channel : channels) cleanup.attempt("close owned channel", channel::finishAndReleaseAll);
+            for (GameProfile profile : admittedProfiles) cleanup.attempt("forget owned cache profile " + profile.getId(),
+                    () -> profileCache.forgetOwned(profile));
+            if (cleanup.clean()) cleanup.attempt("verify native profile save after retirement",
+                    () -> profileCache.verifyNotRepublished(disposableRoot, admittedProfiles));
+            for (UUID uuid : entities) cleanup.attempt("discard owned entity " + uuid, () -> {
+                var entity = level.getEntity(uuid); if (entity != null) entity.discard();
+            });
+            cleanup.attempt("clear fixture claims", () -> AxiomClaims.clear(server));
+            cleanup.attempt("clear fixture active state", () -> WorldAxiomService.clear(server));
+            cleanup.attempt("retire fixture snapshot", () -> Files.deleteIfExists(snapshot));
+            for (var entry : blocks.entrySet()) cleanup.attempt("restore block " + entry.getKey(), () -> {
+                level.setBlock(entry.getKey(), entry.getValue(), 3);
+                check(level.getBlockState(entry.getKey()).equals(entry.getValue()), "Fixture block must restore exactly");
+            });
+            for (var entry : blockEntities.entrySet()) cleanup.attempt("restore block entity " + entry.getKey(), () -> {
+                BlockEntity be = level.getBlockEntity(entry.getKey());
+                check(be != null, "Previously captured block entity missing on restore");
+                be.load(entry.getValue()); be.setChanged();
+            });
+            cleanup.attempt("flush arena restoration", () -> {
                 if (!server.saveEverything(false, true, true)) throw new IOException("Native fixture arena restoration flush did not complete");
-            } catch (RuntimeException | IOException e) { failure = new IOException("Native fixture cleanup failed", e); }
-            try {
-                for (Path p : treeFiles(control)) if (!originalControlFiles.contains(p)) Files.deleteIfExists(p);
-                for (var entry : files.entrySet()) {
+            });
+
+            // Do not install original disk bytes under still-live fixture owners which could overwrite them again.
+            if (cleanup.clean()) {
+                cleanup.attempt("retire fixture-only control files", () -> {
+                    for (Path p : treeFiles(control)) if (!originalControlFiles.contains(p)) Files.deleteIfExists(p);
+                });
+                for (var entry : files.entrySet()) cleanup.attempt("restore original file " + entry.getKey(), () -> {
+                    LifecycleFixtureGuard.requireOwnedPath(disposableRoot, entry.getKey());
                     if (entry.getValue() == null) Files.deleteIfExists(entry.getKey());
                     else { Files.createDirectories(entry.getKey().getParent()); Files.write(entry.getKey(), entry.getValue()); }
+                    check(entry.getValue() == null ? !Files.exists(entry.getKey()) : java.util.Arrays.equals(entry.getValue(), Files.readAllBytes(entry.getKey())),
+                            "Original bytes must match");
+                });
+                cleanup.attempt("verify restored active law authority", () -> {
+                    WorldAxiomService.clear(server);
+                    check(WorldAxiomService.active(server).equals(originalActive), "Root active cache restored semantically from original bytes");
+                });
+            }
+            cleanup.attempt("publish restoration outcome", () -> {
+                Path resultPath = evidenceRoot.resolve("result.json");
+                if (Files.exists(resultPath)) {
+                    JsonObject result = JsonParser.parseString(Files.readString(resultPath)).getAsJsonObject();
+                    result.addProperty("state_restored", cleanup.clean());
+                    if (!cleanup.clean()) { result.addProperty("status", "RESTORE_FAIL"); result.addProperty("restoration_error", cleanup.failure().toString()); }
+                    else if (bodyPassed) result.addProperty("status", "PASS");
+                    Files.writeString(resultPath, result + "\n");
                 }
-                WorldAxiomService.clear(server);
-                check(WorldAxiomService.active(server).equals(originalActive), "Root active cache restored semantically from original bytes");
-                for (var entry : files.entrySet()) check(entry.getValue() == null ? !Files.exists(entry.getKey()) : java.util.Arrays.equals(entry.getValue(), Files.readAllBytes(entry.getKey())), "Original control/lineage/snapshot/projection/player/ops file bytes restored: " + entry.getKey());
-            } catch (RuntimeException | IOException | Error e) {
-                if (failure == null) failure = new IOException("Physical fixture-state restoration failed", e); else failure.addSuppressed(e);
+            });
+            if (!cleanup.clean()) {
+                cleanup.attempt("quarantine contaminated disposable world", () -> LifecycleFixtureGuard.quarantine(disposableRoot, cleanup.failure().toString()));
+                server.halt(false);
             }
-            Path resultPath = evidenceRoot.resolve("result.json");
-            if (Files.exists(resultPath)) {
-                JsonObject result = JsonParser.parseString(Files.readString(resultPath)).getAsJsonObject();
-                result.addProperty("state_restored", failure == null);
-                if (failure != null) { result.addProperty("status", "RESTORE_FAIL"); result.addProperty("restoration_error", failure.toString()); }
-                else if (bodyPassed) result.addProperty("status", "PASS");
-                Files.writeString(resultPath, result + "\n");
-            }
-            if (failure != null) throw failure;
+            cleanup.requireClean();
         }
     }
 

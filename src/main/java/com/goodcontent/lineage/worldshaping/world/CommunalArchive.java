@@ -8,6 +8,7 @@ import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.StringTag;
+import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.item.DyeColor;
@@ -25,28 +26,14 @@ import net.minecraft.world.level.levelgen.Heightmap;
 final class CommunalArchive {
     private CommunalArchive() {}
     static void apply(ServerLevel level, BlockPos anchor, CompoundTag config, CompoundTag journal, WorldPolicyData data) {
+        Site site = readSite(journal);
+        boolean alreadyPlanned = site != null;
         String plaque = ArchiveText.plaque(config.getString("plaque"));
-        ItemStack[] books = new ItemStack[4];
-        for (int i = 0; i < 4; i++) {
-            books[i] = new ItemStack(Items.WRITTEN_BOOK);
-            CompoundTag book = books[i].getOrCreateTag();
-            book.putString("title", "Communal Archive " + (i + 1));
-            book.putString("author", "The previous generation");
-            book.putBoolean("resolved", true);
-            ListTag pages = new ListTag();
-            for (String page : ArchiveText.pages(config.getString("book" + (i + 1))))
-                pages.add(StringTag.valueOf(Component.Serializer.toJson(Component.literal(page))));
-            book.put("pages", pages);
-        }
-        Site site;
-        if (journal.contains("archiveOrigin")) {
-            int[] legs = new int[4];
-            if (journal.getInt("archiveSupportVersion") == 1)
-                for (int i = 0; i < legs.length; i++) legs[i] = journal.getInt("archiveLeg" + i);
-            for (int depth : legs) if (depth < 0 || depth > 16)
-                throw new IllegalStateException("Invalid archived pavilion support depth");
-            site = new Site(BlockPos.of(journal.getLong("archiveOrigin")), legs);
-        } else {
+        var display = ArchiveText.plaqueDisplay(plaque);
+        ItemStack[] books = plannedBooks(config);
+        ItemStack plaqueBook = display.overflowPages().isEmpty() ? ItemStack.EMPTY
+                : writtenBook("Archive Plaque", display.overflowPages());
+        if (site == null) {
             site = findSite(level, anchor);
             // Flush the complete ownership plan BEFORE the first block write.
             journal.putLong("archiveOrigin", site.origin().asLong());
@@ -59,26 +46,33 @@ final class CommunalArchive {
         Map<BlockPos, BlockState> plan = plan(site);
         // Whole-plan retry preflight: permit only air or the exact journal-owned intended block.
         for (Map.Entry<BlockPos, BlockState> e : plan.entrySet()) {
+            if (!level.isInWorldBounds(e.getKey()) || !level.getWorldBorder().isWithinBounds(e.getKey())) {
+                throw new IllegalStateException("Archive plan is outside world bounds at " + e.getKey());
+            }
             BlockState existing = level.getBlockState(e.getKey());
             if (!existing.isAir() && !existing.equals(e.getValue()))
                 throw new IllegalStateException("Archive plan obstructed at " + e.getKey());
         }
         BlockPos signPos = origin.offset(0, 1, -4);
-        Component[] lines = new Component[4];
-        for (int i = 0; i < 4; i++) lines[i] = Component.literal(plaque.substring(Math.min(i * 64, plaque.length()), Math.min((i + 1) * 64, plaque.length())));
-        SignText expectedPlaque = new SignText(lines, lines, DyeColor.BLACK, false);
+        SignText expectedPlaque = plaqueSign(display.rows());
+        var legacyRows = new java.util.ArrayList<String>();
+        if (alreadyPlanned) for (int i = 0; i < 4; i++) {
+            legacyRows.add(plaque.substring(Math.min(i * 64, plaque.length()), Math.min((i + 1) * 64, plaque.length())));
+        }
         if (!level.getBlockState(signPos).isAir()) {
             if (!(level.getBlockEntity(signPos) instanceof SignBlockEntity sign)
-                    || !canWritePlaque(sign.getFrontText(), sign.getBackText(), sign.isWaxed(), expectedPlaque)) {
+                    || !(canWritePlaque(sign.getFrontText(), sign.getBackText(), sign.isWaxed(), expectedPlaque)
+                        || alreadyPlanned && sameSignText(sign.getBackText(), new SignText())
+                        && sameSignText(sign.getFrontText(), plaqueSign(legacyRows)))) {
                 throw new IllegalStateException("Archive plaque contains unowned sign data at " + signPos);
             }
         }
         BlockPos chestPos = origin.offset(0, 1, 2);
         if (level.getBlockEntity(chestPos) instanceof ChestBlockEntity chest) {
             for (int slot = 0; slot < chest.getContainerSize(); slot++) {
-                ItemStack expected = slot < 4 ? books[slot] : ItemStack.EMPTY;
+                ItemStack expected = slot < 4 ? books[slot] : slot == 4 ? plaqueBook : ItemStack.EMPTY;
                 ItemStack found = chest.getItem(slot);
-                if (!found.isEmpty() && !ItemStack.matches(found, expected))
+                if (!compatibleSlot(slot, expected, found, alreadyPlanned))
                     throw new IllegalStateException("Archive chest contains unowned inventory");
             }
         }
@@ -88,7 +82,8 @@ final class CommunalArchive {
         }
         if (!(level.getBlockEntity(chestPos) instanceof ChestBlockEntity chest))
             throw new IllegalStateException("Archive chest missing");
-        for (int i = 0; i < 4; i++) if (chest.getItem(i).isEmpty()) chest.setItem(i, books[i]);
+        for (int i = 0; i < books.length; i++) if (!books[i].isEmpty() && chest.getItem(i).isEmpty()) chest.setItem(i, books[i]);
+        if (!plaqueBook.isEmpty() && chest.getItem(4).isEmpty()) chest.setItem(4, plaqueBook);
         chest.setChanged();
         if (!(level.getBlockEntity(signPos) instanceof SignBlockEntity sign))
             throw new IllegalStateException("Archive plaque missing");
@@ -96,6 +91,43 @@ final class CommunalArchive {
         sign.setWaxed(true);
         sign.setChanged();
         level.sendBlockUpdated(signPos, level.getBlockState(signPos), level.getBlockState(signPos), 3);
+    }
+
+    static ItemStack[] plannedBooks(CompoundTag config) {
+        ItemStack[] books = new ItemStack[4];
+        for (int slot = 0; slot < books.length; slot++) {
+            String text = config.getString("book" + (slot + 1));
+            books[slot] = text.isEmpty() ? ItemStack.EMPTY : writtenBook(slot, text);
+        }
+        return books;
+    }
+
+    static boolean compatibleSlot(int slot, ItemStack expected, ItemStack found, boolean alreadyPlanned) {
+        return found.isEmpty() || ItemStack.matches(found, expected)
+                // Preserve only the exact blank placeholder previously issued for an omitted slot
+                // at this pinned site. It is neither overwritten nor re-created if absent.
+                || alreadyPlanned && slot >= 0 && slot < 4 && expected.isEmpty() && ItemStack.matches(found, writtenBook(slot, ""));
+    }
+
+    private static ItemStack writtenBook(int slot, String text) {
+        return writtenBook("Communal Archive " + (slot + 1), ArchiveText.pages(text));
+    }
+
+    private static ItemStack writtenBook(String title, java.util.List<String> textPages) {
+        ItemStack stack = new ItemStack(Items.WRITTEN_BOOK);
+        CompoundTag book = stack.getOrCreateTag();
+        book.putString("title", title);
+        book.putString("author", "The previous generation");
+        book.putBoolean("resolved", true);
+        ListTag pages = new ListTag();
+        for (String page : textPages) pages.add(StringTag.valueOf(Component.Serializer.toJson(Component.literal(page))));
+        book.put("pages", pages);
+        return stack;
+    }
+
+    private static SignText plaqueSign(java.util.List<String> rows) {
+        Component[] lines = rows.stream().map(Component::literal).toArray(Component[]::new);
+        return new SignText(lines, lines, DyeColor.BLACK, false);
     }
 
     static boolean canWritePlaque(SignText front, SignText back, boolean waxed, SignText expected) {
@@ -109,7 +141,37 @@ final class CommunalArchive {
                 && Arrays.equals(left.getMessages(true), right.getMessages(true));
     }
 
-    private record Site(BlockPos origin, int[] legs) {}
+    record Site(BlockPos origin, int[] legs) {}
+
+    /** Accept the historical origin-only plan, but never reinterpret corrupt versioned data as that plan. */
+    static Site readSite(CompoundTag journal) {
+        int[] legs = new int[4];
+        boolean versioned = journal.contains("archiveSupportVersion");
+        if (!versioned) for (int i = 0; i < legs.length; i++) {
+            if (journal.contains("archiveLeg" + i)) throw new IllegalStateException("Archive support legs lack a version");
+        }
+        if (!journal.contains("archiveOrigin")) {
+            if (versioned || journal.getBoolean("communal_archive")) throw new IllegalStateException("Archive journal lacks its origin");
+            return null;
+        }
+        if (!journal.contains("archiveOrigin", Tag.TAG_LONG)) throw new IllegalStateException("Invalid archive origin tag");
+        BlockPos origin = BlockPos.of(journal.getLong("archiveOrigin"));
+        if (Math.abs((long) origin.getX()) > 29_999_995 || Math.abs((long) origin.getZ()) > 29_999_995) {
+            throw new IllegalStateException("Invalid archive origin coordinates");
+        }
+        if (versioned) {
+            if (!journal.contains("archiveSupportVersion", Tag.TAG_INT) || journal.getInt("archiveSupportVersion") != 1) {
+                throw new IllegalStateException("Unsupported archive support version");
+            }
+            for (int i = 0; i < legs.length; i++) {
+                String key = "archiveLeg" + i;
+                if (!journal.contains(key, Tag.TAG_INT)) throw new IllegalStateException("Archive journal lacks a valid " + key);
+                legs[i] = journal.getInt(key);
+                if (legs[i] < 0 || legs[i] > 16) throw new IllegalStateException("Invalid archived pavilion support depth");
+            }
+        }
+        return new Site(origin, legs);
+    }
 
     private static Site findSite(ServerLevel level, BlockPos anchor) {
         for (int candidate = 0; candidate < 800; candidate++) {

@@ -4,9 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import java.util.ArrayDeque;
 import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.core.BlockPos;
@@ -19,10 +17,8 @@ public final class NativeAmbientObserver {
     private static final AtomicLong SEQUENCE = new AtomicLong();
     private static final ArrayDeque<String> RECENT = new ArrayDeque<>(64);
     private static boolean sealed;
-    private static final ThreadLocal<long[]> DEPTH = ThreadLocal.withInitial(() -> new long[2]);
-    // Retained context<=8 per thread, no target fields/accessors. Native exceptional unwinds
-    // have no RETURN injection: every correlation is explicitly unverified HEAD context.
-    private static final ThreadLocal<Map<String, Object[]>> FRAMES = ThreadLocal.withInitial(LinkedHashMap::new);
+    private static final StackWalker STACK = StackWalker.getInstance();
+    private static final ThreadLocal<AmbientCallPairs> FRAMES = ThreadLocal.withInitial(AmbientCallPairs::new);
     static {
         if (ENABLED) {
             try { Runtime.getRuntime().addShutdownHook(new Thread(NativeAmbientObserver::dump, "axioms-ambient-observer-dump")); }
@@ -40,32 +36,22 @@ public final class NativeAmbientObserver {
         if (!ENABLED) return;
         try {
             int index = stage.equals("heat") ? 0 : 1;
-            long depth = ++DEPTH.get()[index];
+            int depth = nativeDepth(index);
             long id = SEQUENCE.incrementAndGet();
-            long heatDepth = DEPTH.get()[0] - (stage.equals("heat") ? 1 : 0);
-            Object[] heat = FRAMES.get().get("heat:" + heatDepth);
-            Level observed = level != null ? level : heat == null ? null : (Level) heat[1];
             BlockPos center = pos == null ? null : pos.immutable();
-            boolean contextRetained = FRAMES.get().size() < 8;
-            if (contextRetained) FRAMES.get().put(stage + ":" + depth,
-                    new Object[]{id, observed, center, System.nanoTime()});
+            boolean contextRetained = FRAMES.get().head(index, depth, id, System.nanoTime());
             JsonObject row = base(stage, "HEAD", id, depth);
             row.addProperty("context_retained", contextRetained);
             row.addProperty("context_proof", "head_context_only_exception_unwind_unverified");
-            if (heat != null) row.addProperty("heat_context_call", (Long) heat[0]);
             row.addProperty("coord_space", chunkCoordinates ? "chunk" : "block");
             if (center != null) {
                 row.addProperty("arg_x", center.getX()); row.addProperty("arg_y", center.getY()); row.addProperty("arg_z", center.getZ());
                 int cx = chunkCoordinates ? center.getX() : center.getX() >> 4;
                 int cz = chunkCoordinates ? center.getZ() : center.getZ() >> 4;
                 row.addProperty("center_chunk_x", cx); row.addProperty("center_chunk_z", cz);
-                if (heat != null && heat[2] != null) {
-                    BlockPos holder = (BlockPos) heat[2];
-                    row.addProperty("heat_holder_x", holder.getX()); row.addProperty("heat_holder_y", holder.getY()); row.addProperty("heat_holder_z", holder.getZ());
-                    row.addProperty("delta_from_heat_chunk_x", (long) cx - (holder.getX() >> 4));
-                    row.addProperty("delta_from_heat_chunk_z", (long) cz - (holder.getZ() >> 4));
-                }
-                if (observed instanceof ServerLevel serverLevel) {
+                // Only the current invocation's native Level parameter authorizes terrain reads.
+                // The standalone wind method has no Level argument; do not guess it from prior heat.
+                if (level instanceof ServerLevel serverLevel) {
                     row.addProperty("dimension", serverLevel.dimension().location().toString());
                     boolean main = serverLevel.getServer().isSameThread();
                     row.addProperty("server_thread", main);
@@ -73,7 +59,7 @@ public final class NativeAmbientObserver {
                         row.addProperty("game_time_observed", serverLevel.getGameTime());
                         row.add("checks", observe(serverLevel, cx, cz));
                     } else row.addProperty("checks_skipped", "not_server_thread_no_chunk_apis_called");
-                } else row.addProperty("checks_skipped", observed == null ? "missing_heat_level_context" : "not_server_level");
+                } else row.addProperty("checks_skipped", level == null ? "no_native_level_argument" : "not_server_level");
             } else row.addProperty("checks_skipped", "null_argument");
             retain(row); // HEAD retained BEFORE returning to the actual possibly-blocking target.
         } catch (Throwable error) { observationError(stage, error); }
@@ -83,15 +69,21 @@ public final class NativeAmbientObserver {
         if (!ENABLED) return;
         try {
             int index = stage.equals("heat") ? 0 : 1;
-            long depth = DEPTH.get()[index];
-            Object[] frame = FRAMES.get().remove(stage + ":" + depth);
-            DEPTH.get()[index] = Math.max(0, depth - 1);
+            int depth = nativeDepth(index);
+            var frame = FRAMES.get().returned(index, depth);
             if (frame == null) return; // Never invent a pair after context cap/exceptional unwind.
-            JsonObject row = base(stage, "RETURN", (Long) frame[0], depth);
-            row.addProperty("elapsed_ns", System.nanoTime() - (Long) frame[3]);
+            JsonObject row = base(stage, "RETURN", frame.id(), depth);
+            row.addProperty("elapsed_ns", System.nanoTime() - frame.started());
             row.addProperty("native_result_text", String.valueOf(value));
             retain(row); // No repeated chunk reads at RETURN, total<=49 per invocation.
         } catch (Throwable error) { observationError(stage, error); }
+    }
+
+    private static int nativeDepth(int stage) {
+        String owner = stage == 0 ? "com.goodcontent.heatpipes.ColdSweatAmbientSampler" : "weather2.weathersystem.wind.WindManager";
+        String method = stage == 0 ? "sampleWorldTemp" : "calculateAverageChunkHeightAround";
+        return STACK.walk(frames -> (int) frames.limit(256).filter(frame -> frame.getClassName().equals(owner)
+                && frame.getMethodName().equals(method)).count());
     }
 
     /** Union of sparse Weather25 and contiguous5x5, exactly49 distinct offsets. */

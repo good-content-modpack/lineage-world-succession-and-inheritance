@@ -36,8 +36,10 @@ final class AxiomEngraving {
     }
     static void glyph(GuiGraphics g, int cx, int cy, String id, int color) {
         var rows = AxiomSigils.rows(id);
-        for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++)
-            if (rows.get(y).charAt(x) == '#') g.fill(cx + x - 8, cy + y - 8, cx + x - 7, cy + y - 7, color);
+        g.drawManaged(() -> {
+            for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++)
+                if (rows.get(y).charAt(x) == '#') g.fill(cx + x - 8, cy + y - 8, cx + x - 7, cy + y - 7, color);
+        });
     }
 
     /** Optional branch-only emblem, never used as an individual node's identity. */

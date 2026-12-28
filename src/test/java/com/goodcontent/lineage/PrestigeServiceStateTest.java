@@ -55,6 +55,32 @@ final class PrestigeServiceStateTest {
         assertFalse(Files.exists(axioms));
     }
 
+    @Test void recoveryConsentMustMatchAllTargetBytesAndTheirLineage(@TempDir Path control) throws Exception {
+        var staged = Files.writeString(control.resolve("staged-request-v5.tsv"), "invalid plan A");
+        var perks = control.resolve("staged-perks-v2.tsv");
+        String displayed = PrestigeService.recoveryFingerprint("lineage/4/world/staged", staged, perks);
+        assertEquals(displayed, PrestigeService.recoveryFingerprint("lineage/4/world/staged", staged, perks));
+        assertFalse(displayed.equals(PrestigeService.recoveryFingerprint("lineage/5/world/staged", staged, perks)));
+        Files.writeString(perks, "new state");
+        assertFalse(displayed.equals(PrestigeService.recoveryFingerprint("lineage/4/world/staged", staged, perks)));
+        Files.delete(perks);
+        Files.writeString(staged, "invalid plan B");
+        assertFalse(displayed.equals(PrestigeService.recoveryFingerprint("lineage/4/world/staged", staged, perks)));
+        Files.writeString(staged, "x".repeat(com.goodcontent.lineage.worldshaping.AxiomContracts.MAX_BYTES + 1));
+        assertThrows(java.io.IOException.class, () -> PrestigeService.recoveryFingerprint("lineage/4/world/staged", staged, perks));
+    }
+
+    @Test void postCommitCleanupFailureKeepsTheSuccessMarkerAndDoesNotAbortOtherCleanup(@TempDir Path control) throws Exception {
+        var reset = Files.writeString(control.resolve("reset-request-v5.tsv"), "durably published marker");
+        var staged = Files.createDirectory(control.resolve("staged-request-v5.tsv"));
+        var draft = Files.writeString(control.resolve("draft-v5.tsv"), "retired");
+        var warned = new java.util.ArrayList<Path>();
+        assertDoesNotThrow(() -> PrestigeService.retireCommittedControls(control, (path, failure) -> warned.add(path)));
+        assertEquals(List.of(staged), warned);
+        assertFalse(Files.exists(draft));
+        assertEquals("durably published marker", Files.readString(reset));
+    }
+
     @Test void installedResetCanRequestStopOnlyForItsExactCurrentSource() throws Exception {
         var lineage = new PrestigeContracts.Lineage("lineage-test", 1, 1);
         var reset = new PrestigeContracts.Reset("lineage-test", 1, "tx-approved", "world", 77L, BIOMES);

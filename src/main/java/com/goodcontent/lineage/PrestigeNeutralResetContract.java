@@ -53,11 +53,13 @@ public final class PrestigeNeutralResetContract {
             throw new IOException("reset parent must already exist");
         }
         if (Files.exists(target, LinkOption.NOFOLLOW_LINKS)) throw new FileAlreadyExistsException(target.toString());
+        requireNoLegacyPartial(parent, target.getFileName().toString());
+        forceDirectory(parent); // Refuse unsupported durability before installing any control name.
         byte[] beforeLineage = Files.readAllBytes(lineagePath);
         byte[] beforeReset = Files.readAllBytes(resetPath);
         byte[] beforeActive = Files.readAllBytes(activePath);
         byte[] body = encoded(source);
-        Path partial = target.resolveSibling(target.getFileName() + "." + UUID.randomUUID() + ".partial");
+        Path partial = target.resolveSibling(target.getFileName() + ".partial");
         try (FileChannel file = FileChannel.open(partial, StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE)) {
             ByteBuffer bytes = ByteBuffer.wrap(body);
             while (bytes.hasRemaining()) file.write(bytes);
@@ -69,11 +71,28 @@ public final class PrestigeNeutralResetContract {
                 || !source.equals(source(lineagePath, resetPath, activePath))) {
             throw new IOException("source contracts changed during neutral reset publication");
         }
+        // Persist the one-shot reservation before trying to install the target.
+        forceDirectory(parent);
         Files.createLink(target, partial); // CREATE_NEW semantics: never overwrite an existing reset.
         forceDirectory(parent);
         Files.delete(partial);
         forceDirectory(parent);
         return readNeutral(target, lineagePath, resetPath, activePath);
+    }
+
+    private static void requireNoLegacyPartial(Path parent, String name) throws IOException {
+        String prefix = name + ".";
+        String suffix = ".partial";
+        try (var children = Files.newDirectoryStream(parent, path -> {
+            String candidate = path.getFileName().toString();
+            if (!candidate.startsWith(prefix) || !candidate.endsWith(suffix)
+                    || candidate.length() != prefix.length() + 36 + suffix.length()) return false;
+            String id = candidate.substring(prefix.length(), candidate.length() - suffix.length());
+            try { return UUID.fromString(id).toString().equals(id); }
+            catch (IllegalArgumentException invalid) { return false; }
+        })) {
+            if (children.iterator().hasNext()) throw new FileAlreadyExistsException(name, null, "interrupted neutral reset publication; abandon this fixture attempt");
+        }
     }
 
     private record Source(PrestigeContracts.Lineage lineage, PrestigeContracts.Reset reset,

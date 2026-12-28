@@ -22,12 +22,42 @@ final class AxiomLayoutTest {
         }
     }
 
+    @Test void shortConfigurableInspectorReservesScrollableTextBelowTheStatusHeader() {
+        for (int width : new int[]{320, 640}) for (int height = 230; height <= 252; height++) {
+            var layout = AxiomLayout.compute(width, height, 0);
+            var body = AxiomLayout.inspectorText(layout, 1, true);
+            assertTrue(body.body().height() >= 11);
+            assertTrue(body.body().bottom() < layout.detail().bottom() - 51);
+            var status = AxiomLayout.statusRow(layout);
+            assertFalse(AxiomLayout.overlaps(status, body.body()));
+            assertTrue(status.bottom() <= layout.map().y());
+            assertTrue(status.bottom() < height - 31);
+        }
+        assertTrue(AxiomLayout.inspectorText(AxiomLayout.compute(640, 240, 0), 1, true).scrollHeader());
+    }
+
+    @Test void claimPickersStartFromLivingWorldNotNextDraft() {
+        var active = new net.minecraft.nbt.CompoundTag();
+        var font = new net.minecraft.nbt.CompoundTag(); font.putString("currency", "tempo"); active.put("font_atlas", font);
+        var draft = new net.minecraft.nbt.CompoundTag();
+        var next = new net.minecraft.nbt.CompoundTag(); next.putString("currency", "impact"); draft.put("font_atlas", next);
+        var view = new com.goodcontent.lineage.worldshaping.AxiomView(4, 0, true, false,
+                java.util.Set.of("font_atlas"), draft, "", "", java.util.Set.of("font_atlas"), active);
+        assertEquals("tempo", WorldAxiomScreen.defaultClaim(view, "font_atlas", "currency", new String[] {"tempo", "renewal", "impact"}));
+        assertEquals("monument", WorldAxiomScreen.defaultClaim(view, "cartographers_memory", "kind", new String[] {"monument", "fortress"}));
+    }
+
     @Test void oversizedFontDoesNotHideOrRelocateSelectableNodes() {
         var layout = AxiomLayout.compute(854, 480, 0);
         int[] widths = new int[AxiomCatalog.nodes().size()];
         Arrays.fill(widths, 28);
         var normal = AxiomLayout.labels(layout, widths, 8);
         assertEquals(widths.length, normal.size());
+        widths[0] = 5000;
+        var oversized = AxiomLayout.labels(layout, widths, 8);
+        assertFalse(oversized.stream().anyMatch(label -> label.index() == 0));
+        assertTrue(oversized.stream().allMatch(label -> label.bounds().width() == widths[label.index()]
+                && label.bounds().right() <= layout.map().right()));
         // Width fits the atlas box but can't fit around its icon rectangles.
         Arrays.fill(widths, layout.map().width() - 4);
         assertTrue(AxiomLayout.labels(layout, widths, 8).size() < normal.size());

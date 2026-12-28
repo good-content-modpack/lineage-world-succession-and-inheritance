@@ -1,18 +1,25 @@
 package com.goodcontent.lineage.mixin;
 
 import com.goodcontent.lineage.SchematicPrinterAccess;
+import com.goodcontent.lineage.SchematicSubstitutionFlight;
+import com.goodcontent.lineage.SchematicannonRuleSnapshot;
 import com.goodcontent.lineage.SchematicannonSubstitutionAccess;
 import com.goodcontent.lineage.SchematicannonSubstitutions;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
+import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.simibubi.create.content.schematics.SchematicPrinter;
 import com.simibubi.create.content.schematics.cannon.SchematicannonBlockEntity;
 import com.simibubi.create.content.schematics.requirement.ItemRequirement;
+import com.simibubi.create.foundation.utility.BlockHelper;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.UUID;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.resources.ResourceLocation;
-import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.item.ItemStack;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
@@ -21,126 +28,162 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
-import java.util.LinkedHashMap;
-import java.util.Map;
-
 @Mixin(value = SchematicannonBlockEntity.class, remap = false)
 public abstract class SchematicannonBlockEntityMixin implements SchematicannonSubstitutionAccess {
     @Unique private static final String WORLD_LIFECYCLE_MANAGER_RULES = "WorldLifecycleManagerSubstitutions";
-    @Unique private final LinkedHashMap<ResourceLocation, ResourceLocation> worldLifecycleManager$rules = new LinkedHashMap<>();
-
-    @Unique private final Map<ResourceLocation,java.util.UUID> worldLifecycleManager$authors=new LinkedHashMap<>();
-    @Unique private ResourceLocation worldLifecycleManager$pendingSource,worldLifecycleManager$pendingTarget;
+    @Unique private final LinkedHashMap<ResourceLocation, SchematicannonRuleSnapshot.Rule> worldLifecycleManager$rules = new LinkedHashMap<>();
+    @Unique private Tag worldLifecycleManager$unrecognizedRules;
+    @Unique private SchematicannonSubstitutions.Attempt worldLifecycleManager$attempt;
+    @Unique private boolean worldLifecycleManager$paid;
+    @Unique private long worldLifecycleManager$checkedMaterialsAt = Long.MIN_VALUE;
     @Shadow public SchematicPrinter printer;
+    @Shadow protected abstract boolean grabItemsFromAttachedInventories(ItemRequirement.StackRequirement requirement, boolean simulate);
 
     @Inject(method = "read", at = @At("RETURN"))
     private void worldLifecycleManager$read(CompoundTag tag, boolean clientPacket, CallbackInfo ci) {
-        worldLifecycleManager$rules.clear(); worldLifecycleManager$authors.clear();
-        ListTag list = tag.getList(WORLD_LIFECYCLE_MANAGER_RULES, Tag.TAG_COMPOUND);
-        for (int index = 0; index < list.size() && worldLifecycleManager$rules.size() < SchematicannonSubstitutions.MAX_RULES; index++) {
-            CompoundTag row = list.getCompound(index);
-            ResourceLocation source = ResourceLocation.tryParse(row.getString("Source"));
-            ResourceLocation target = ResourceLocation.tryParse(row.getString("Target"));
-            if (source == null || target == null || source.equals(target)) continue;
-            worldLifecycleManager$rules.put(source, target);
-            if(row.hasUUID("Author"))worldLifecycleManager$authors.put(source,row.getUUID("Author"));
+        worldLifecycleManager$rules.clear();
+        worldLifecycleManager$unrecognizedRules = null;
+        worldLifecycleManager$checkedMaterialsAt = Long.MIN_VALUE;
+        Tag raw = tag.get(WORLD_LIFECYCLE_MANAGER_RULES);
+        try { worldLifecycleManager$rules.putAll(SchematicannonRuleSnapshot.decode(raw)); }
+        catch (IllegalArgumentException rejected) {
+            worldLifecycleManager$unrecognizedRules = raw.copy();
+            if (!clientPacket) com.goodcontent.lineage.PrestigeMod.LOGGER.warn("Schematicannon substitution data retained but disabled", rejected);
         }
     }
 
     @Inject(method = "write", at = @At("RETURN"))
     private void worldLifecycleManager$write(CompoundTag tag, boolean clientPacket, CallbackInfo ci) {
-        ListTag list = new ListTag();
-        worldLifecycleManager$rules.forEach((source, target) -> {
-            CompoundTag row = new CompoundTag();
-            row.putString("Source", source.toString());
-            row.putString("Target", target.toString());
-            if(worldLifecycleManager$authors.containsKey(source))row.putUUID("Author",worldLifecycleManager$authors.get(source));
-            list.add(row);
-        });
-        tag.put(WORLD_LIFECYCLE_MANAGER_RULES, list);
+        tag.put(WORLD_LIFECYCLE_MANAGER_RULES, worldLifecycleManager$unrecognizedRules != null
+                ? worldLifecycleManager$unrecognizedRules.copy() : SchematicannonRuleSnapshot.encode(worldLifecycleManager$rules));
     }
 
-    @Inject(method="tickPrinter",at=@At("HEAD"))
-    private void worldLifecycleManager$beginPrint(CallbackInfo ci){
-        worldLifecycleManager$pendingSource=null;worldLifecycleManager$pendingTarget=null;
-        // Attached inventories can change without a rule edit. Rebuild the native
-        // checklist before readiness and substitution decisions are presented.
-        SchematicannonBlockEntity cannon=(SchematicannonBlockEntity)(Object)this;
-        cannon.findInventories();
-        cannon.updateChecklist();
+    @WrapOperation(method = "tick", at = @At(value = "INVOKE",
+            target = "Lcom/simibubi/create/content/schematics/cannon/SchematicannonBlockEntity;tickPrinter()V"))
+    private void worldLifecycleManager$onePrintAttempt(SchematicannonBlockEntity cannon, Operation<Void> original) {
+        try { original.call(cannon); }
+        finally { worldLifecycleManager$attempt = null; worldLifecycleManager$paid = false; }
     }
-    @Inject(method="launchBlock",at=@At("HEAD"), cancellable=true)
-    private void worldLifecycleManager$revalidateStock(net.minecraft.core.BlockPos position,
-            net.minecraft.world.item.ItemStack material,BlockState state,CompoundTag blockData,CallbackInfo ci){
-        if(worldLifecycleManager$pendingSource==null||!state.getBlock().builtInRegistryHolder().key().location().equals(worldLifecycleManager$pendingTarget))return;
-        SchematicannonBlockEntity cannon=(SchematicannonBlockEntity)(Object)this;
-        ItemRequirement.StackRequirement replacement=SchematicannonSubstitutions.simpleRequirement(ItemRequirement.of(state,null));
-        if(replacement==null) { ci.cancel(); return; }
-        int reserved=SchematicannonSubstitutions.nativeRequirement(cannon,replacement.stack.getItem());
-        if(SchematicannonSubstitutions.availableCount(cannon,replacement)<reserved+replacement.stack.getCount()) ci.cancel();
-    }
-    @Inject(method="launchBlock",at=@At("RETURN"))
-    private void worldLifecycleManager$launched(net.minecraft.core.BlockPos position,net.minecraft.world.item.ItemStack material,BlockState state,CompoundTag blockData,CallbackInfo ci){
-        SchematicannonBlockEntity cannon=(SchematicannonBlockEntity)(Object)this;
-        if(worldLifecycleManager$pendingSource==null||!worldLifecycleManager$authors.containsKey(worldLifecycleManager$pendingSource)||cannon.flyingBlocks.isEmpty())return;
-        if(!BuiltInRegistries.BLOCK.getKey(state.getBlock()).equals(worldLifecycleManager$pendingTarget))return;
-        var flight=cannon.flyingBlocks.get(cannon.flyingBlocks.size()-1);
-        if(!flight.target.equals(position))return;
-        var provenance=new CompoundTag();provenance.putUUID("owner",worldLifecycleManager$authors.get(worldLifecycleManager$pendingSource));provenance.putUUID("operation",java.util.UUID.randomUUID());
-        provenance.putString("source",worldLifecycleManager$pendingSource.toString());provenance.putString("target",worldLifecycleManager$pendingTarget.toString());
-        ((com.goodcontent.lineage.SchematicSubstitutionFlight)flight).worldLifecycleManager$provenance(provenance);
-        worldLifecycleManager$pendingSource=null;worldLifecycleManager$pendingTarget=null;
-    }
+
     @Redirect(method = "tickPrinter", at = @At(value = "INVOKE",
             target = "Lcom/simibubi/create/content/schematics/SchematicPrinter;getCurrentRequirement()Lcom/simibubi/create/content/schematics/requirement/ItemRequirement;"))
     private ItemRequirement worldLifecycleManager$resolveRequirement(SchematicPrinter printer) {
         ItemRequirement original = printer.getCurrentRequirement();
-        ItemRequirement.StackRequirement originalStack = SchematicannonSubstitutions.simpleRequirement(original);
-        if (originalStack == null || worldLifecycleManager$rules.isEmpty()) return original;
+        if (worldLifecycleManager$rules.isEmpty()) return original;
+        ItemRequirement.StackRequirement sourceStack = SchematicannonSubstitutions.simpleRequirement(original);
+        if (sourceStack == null) return original;
         SchematicannonBlockEntity cannon = (SchematicannonBlockEntity) (Object) this;
-        if (cannon.hasCreativeCrate || SchematicannonSubstitutions.available(cannon, originalStack)) return original;
-        BlockState sourceState = ((SchematicPrinterAccess) printer).worldLifecycleManager$currentState();
-        if (!SchematicannonSubstitutions.eligible(sourceState)) return original;
-        ResourceLocation sourceId = BuiltInRegistries.BLOCK.getKey(sourceState.getBlock());
-        ResourceLocation targetId = worldLifecycleManager$rules.get(sourceId);
-        if (targetId == null || !BuiltInRegistries.BLOCK.containsKey(targetId)) return original;
-        Block target = BuiltInRegistries.BLOCK.get(targetId);
-        BlockState replacement = SchematicannonSubstitutions.replacementState(sourceState, target);
+        if (cannon.hasCreativeCrate) return original;
+        var sourceState = BlockHelper.setZeroAge(((SchematicPrinterAccess) printer).worldLifecycleManager$currentState());
+        ResourceLocation source = BuiltInRegistries.BLOCK.getKey(sourceState.getBlock());
+        var rule = worldLifecycleManager$rules.get(source);
+        if (rule == null || !SchematicannonSubstitutions.eligible(sourceState) || !BuiltInRegistries.BLOCK.containsKey(rule.target())) return original;
+        var replacement = SchematicannonSubstitutions.replacementState(sourceState, BuiltInRegistries.BLOCK.get(rule.target()));
         if (!SchematicannonSubstitutions.eligible(replacement)) return original;
-        ItemRequirement replacementRequirement = ItemRequirement.of(replacement, null);
-        ItemRequirement.StackRequirement replacementStack = SchematicannonSubstitutions.simpleRequirement(replacementRequirement);
-        if (replacementStack == null) return original;
-        int reservedForNativeBlocks = SchematicannonSubstitutions.nativeRequirement(cannon, replacementStack.stack.getItem());
-        if (SchematicannonSubstitutions.availableCount(cannon, replacementStack)
-                < reservedForNativeBlocks + replacementStack.stack.getCount()) return original;
-        worldLifecycleManager$pendingSource=sourceId;worldLifecycleManager$pendingTarget=targetId;
-        ((SchematicPrinterAccess) printer).worldLifecycleManager$replaceCurrentState(replacement);
-        return printer.getCurrentRequirement();
+        ItemRequirement requirement = ItemRequirement.of(replacement, null);
+        ItemRequirement.StackRequirement charge = SchematicannonSubstitutions.simpleRequirement(requirement);
+        if (charge == null) return original;
+        long now = cannon.getLevel().getGameTime();
+        if (worldLifecycleManager$checkedMaterialsAt == Long.MIN_VALUE || now < worldLifecycleManager$checkedMaterialsAt
+                || now - worldLifecycleManager$checkedMaterialsAt >= 20) {
+            cannon.updateChecklist(); // Includes inventory discovery. Reserve against a complete native checklist.
+            worldLifecycleManager$checkedMaterialsAt = now;
+        } else cannon.findInventories();
+        if (cannon.checklist.blocksNotLoaded || SchematicannonSubstitutions.canPay(cannon, sourceStack, 0)
+                || !SchematicannonSubstitutions.canPay(cannon, charge, SchematicannonSubstitutions.nativeRequirement(cannon, charge.stack.getItem()))) {
+            return original;
+        }
+        worldLifecycleManager$attempt = new SchematicannonSubstitutions.Attempt(printer.getCurrentTarget().immutable(),
+                sourceState, replacement, source, rule.target(), charge, rule.author());
+        return requirement;
+    }
+
+    @Redirect(method = "tickPrinter", at = @At(value = "INVOKE",
+            target = "Lcom/simibubi/create/content/schematics/SchematicPrinter;shouldPlaceCurrent(Lnet/minecraft/world/level/Level;Lcom/simibubi/create/content/schematics/SchematicPrinter$PlacementPredicate;)Z"))
+    private boolean worldLifecycleManager$checkPlacement(SchematicPrinter printer, Level level, SchematicPrinter.PlacementPredicate predicate) {
+        var attempt = worldLifecycleManager$attempt;
+        if (attempt == null) return printer.shouldPlaceCurrent(level, predicate);
+        // Native checks still reject already-correct originals, unloaded targets and unbreakable blocks.
+        return printer.shouldPlaceCurrent(level, (pos, original, blockEntity, existing, other, merge) ->
+                attempt.matches(pos, original) && blockEntity == null && existing != attempt.placement()
+                        && predicate.shouldPlace(pos, attempt.placement(), null, existing, other, false));
+    }
+
+    @Redirect(method = "tickPrinter", at = @At(value = "INVOKE", ordinal = 1,
+            target = "Lcom/simibubi/create/content/schematics/cannon/SchematicannonBlockEntity;grabItemsFromAttachedInventories(Lcom/simibubi/create/content/schematics/requirement/ItemRequirement$StackRequirement;Z)Z"))
+    private boolean worldLifecycleManager$charge(SchematicannonBlockEntity cannon, ItemRequirement.StackRequirement charge, boolean simulate) {
+        var attempt = worldLifecycleManager$attempt;
+        if (attempt == null) return grabItemsFromAttachedInventories(charge, simulate);
+        var current = BlockHelper.setZeroAge(((SchematicPrinterAccess) printer).worldLifecycleManager$currentState());
+        if (simulate || charge != attempt.charge() || !attempt.matches(printer.getCurrentTarget(), current)
+                || cannon.checklist.blocksNotLoaded || !SchematicannonSubstitutions.canPay(cannon, charge,
+                        SchematicannonSubstitutions.nativeRequirement(cannon, charge.stack.getItem()))) return false;
+        // Count and pay exactly once, before placement; never run a reserve check after extraction.
+        return worldLifecycleManager$paid = grabItemsFromAttachedInventories(charge, false);
+    }
+
+    @Inject(method = "tickPrinter", at = @At(value = "INVOKE",
+            target = "Lcom/simibubi/create/content/schematics/SchematicPrinter;handleCurrentTarget(Lcom/simibubi/create/content/schematics/SchematicPrinter$BlockTargetHandler;Lcom/simibubi/create/content/schematics/SchematicPrinter$EntityTargetHandler;)V"), cancellable = true)
+    private void worldLifecycleManager$pauseUnpaid(CallbackInfo ci) {
+        var attempt = worldLifecycleManager$attempt;
+        if (attempt == null || worldLifecycleManager$paid) return;
+        var cannon = (SchematicannonBlockEntity) (Object) this;
+        cannon.missingItem = attempt.charge().stack.copy();
+        cannon.state = SchematicannonBlockEntity.State.PAUSED;
+        cannon.statusMsg = "missingBlock";
+        cannon.sendData();
+        ci.cancel(); // No flight, fuel charge or advancement past this target.
+    }
+
+    @Redirect(method = "tickPrinter", at = @At(value = "INVOKE",
+            target = "Lcom/simibubi/create/content/schematics/SchematicPrinter;handleCurrentTarget(Lcom/simibubi/create/content/schematics/SchematicPrinter$BlockTargetHandler;Lcom/simibubi/create/content/schematics/SchematicPrinter$EntityTargetHandler;)V"))
+    private void worldLifecycleManager$dispatch(SchematicPrinter printer, SchematicPrinter.BlockTargetHandler block, SchematicPrinter.EntityTargetHandler entity) {
+        var attempt = worldLifecycleManager$attempt;
+        if (attempt == null) { printer.handleCurrentTarget(block, entity); return; }
+        var cannon = (SchematicannonBlockEntity) (Object) this;
+        int flights = cannon.flyingBlocks.size();
+        printer.handleCurrentTarget((pos, original, data) -> {
+            if (attempt.matches(pos, original)) block.handle(pos, attempt.placement(), null);
+        }, entity);
+        if (attempt.author() == null || cannon.flyingBlocks.size() != flights + 1) return;
+        var flight = cannon.flyingBlocks.get(flights);
+        if (!flight.target.equals(attempt.position())) return;
+        var provenance = new CompoundTag();
+        provenance.putUUID("owner", attempt.author()); provenance.putUUID("operation", UUID.randomUUID());
+        provenance.putString("source", attempt.source().toString()); provenance.putString("target", attempt.target().toString());
+        ((SchematicSubstitutionFlight) flight).worldLifecycleManager$provenance(provenance);
     }
 
     @Override public Map<ResourceLocation, ResourceLocation> worldLifecycleManager$substitutions() {
-        return Map.copyOf(worldLifecycleManager$rules);
+        var targets = new LinkedHashMap<ResourceLocation, ResourceLocation>();
+        worldLifecycleManager$rules.forEach((source, rule) -> targets.put(source, rule.target()));
+        return Map.copyOf(targets);
     }
 
-    @Override public void worldLifecycleManager$setSubstitution(ResourceLocation source, ResourceLocation target) {
-        SchematicannonSubstitutions.validateRule(source, target, worldLifecycleManager$rules);
-        if (!worldLifecycleManager$rules.containsKey(source) && worldLifecycleManager$rules.size() >= SchematicannonSubstitutions.MAX_RULES) {
-            throw new IllegalStateException("schematicannon substitution rule limit reached");
+    @Override public void worldLifecycleManager$setSubstitution(ResourceLocation source, ResourceLocation target, UUID author) {
+        worldLifecycleManager$requireEditable();
+        if (SchematicannonRuleSnapshot.setMapping(worldLifecycleManager$rules, source, target, author)) {
+            worldLifecycleManager$changed();
         }
-        worldLifecycleManager$authors.remove(source);
-        worldLifecycleManager$rules.put(source, target);
-        worldLifecycleManager$changed();
     }
 
-    @Override public void worldLifecycleManager$author(ResourceLocation source,java.util.UUID owner){if(worldLifecycleManager$rules.containsKey(source)){worldLifecycleManager$authors.put(source,owner);((SchematicannonBlockEntity)(Object)this).setChanged();}}
-    @Override public java.util.UUID worldLifecycleManager$author(ResourceLocation source){return worldLifecycleManager$authors.get(source);}
+    @Override public UUID worldLifecycleManager$author(ResourceLocation source) {
+        var rule = worldLifecycleManager$rules.get(source);
+        return rule == null ? null : rule.author();
+    }
+
     @Override public void worldLifecycleManager$clearSubstitution(ResourceLocation source) {
-        worldLifecycleManager$authors.remove(source);
+        worldLifecycleManager$requireEditable();
         if (worldLifecycleManager$rules.remove(source) != null) worldLifecycleManager$changed();
     }
 
     @Override public void worldLifecycleManager$clearSubstitutions() {
-        if (!worldLifecycleManager$rules.isEmpty()) { worldLifecycleManager$authors.clear(); worldLifecycleManager$rules.clear(); worldLifecycleManager$changed(); }
+        worldLifecycleManager$requireEditable();
+        if (!worldLifecycleManager$rules.isEmpty()) { worldLifecycleManager$rules.clear(); worldLifecycleManager$changed(); }
+    }
+
+    @Unique private void worldLifecycleManager$requireEditable() {
+        if (worldLifecycleManager$unrecognizedRules != null) throw new IllegalStateException("saved substitution rules need offline review");
     }
 
     @Unique private void worldLifecycleManager$changed() {
@@ -148,10 +191,11 @@ public abstract class SchematicannonBlockEntityMixin implements SchematicannonSu
         if (cannon.state == SchematicannonBlockEntity.State.RUNNING) {
             cannon.state = SchematicannonBlockEntity.State.PAUSED;
             cannon.statusMsg = "ready";
-            cannon.missingItem = net.minecraft.world.item.ItemStack.EMPTY;
+            cannon.missingItem = ItemStack.EMPTY;
         }
         cannon.setChanged();
         cannon.updateChecklist();
+        worldLifecycleManager$checkedMaterialsAt = cannon.getLevel().getGameTime();
         cannon.sendData();
     }
 }

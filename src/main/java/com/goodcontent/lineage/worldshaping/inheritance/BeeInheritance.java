@@ -22,29 +22,36 @@ final class BeeInheritance {
     private BeeInheritance() {}
 
     static CompoundTag capture(ItemStack stack) {
-        require(!stack.isEmpty() && stack.hasTag()
-            && stack.getTag().contains(GeneticHelper.CHROMOSOME_A, Tag.TAG_COMPOUND)
-            && stack.getTag().contains(GeneticHelper.CHROMOSOME_B, Tag.TAG_COMPOUND), "Bee must have a complete native genome");
+        require(!stack.isEmpty(), "Bee item is empty");
+        return captureGenome(stack.getTag());
+    }
+
+    static CompoundTag captureGenome(CompoundTag itemTag) {
+        require(itemTag != null && itemTag.contains(GeneticHelper.CHROMOSOME_A, Tag.TAG_COMPOUND)
+                && itemTag.contains(GeneticHelper.CHROMOSOME_B, Tag.TAG_COMPOUND), "Bee must have a complete native genome");
         CompoundTag out = new CompoundTag();
-        // Native API reconstructs the genome; only canonical native gene fields leave this adapter.
-        Genome genome = GeneticHelper.getGenome(stack.copy());
-        out.put("primary", genome.getPrimary().serialize());
-        out.put("secondary", genome.getSecondary().serialize());
+        out.put("primary", itemTag.get(GeneticHelper.CHROMOSOME_A));
+        out.put("secondary", itemTag.get(GeneticHelper.CHROMOSOME_B));
         validate(out);
-        // Reject incomplete/unknown old genome fields rather than allowing native defaults to fill gaps.
-        require(out.getCompound("primary").equals(stack.getTag().getCompound(GeneticHelper.CHROMOSOME_A))
-            && out.getCompound("secondary").equals(stack.getTag().getCompound(GeneticHelper.CHROMOSOME_B)), "Noncanonical or incomplete bee genome");
-        return out;
+        // Copy only the two vetted fields. Do not decode or clone the unowned item tag.
+        return out.copy();
+    }
+
+    static boolean matchesGenome(CompoundTag itemTag, CompoundTag verified) {
+        return itemTag != null && itemTag.contains(GeneticHelper.CHROMOSOME_A, Tag.TAG_COMPOUND)
+                && itemTag.contains(GeneticHelper.CHROMOSOME_B, Tag.TAG_COMPOUND)
+                && verified.getCompound("primary").equals(itemTag.getCompound(GeneticHelper.CHROMOSOME_A))
+                && verified.getCompound("secondary").equals(itemTag.getCompound(GeneticHelper.CHROMOSOME_B));
     }
 
     static void validate(CompoundTag data) {
         keys(data, Set.of("primary", "secondary"));
         typed(data, "primary", Tag.TAG_COMPOUND); typed(data, "secondary", Tag.TAG_COMPOUND);
-        require(data.sizeInBytes() <= 14000, "Bee genome too large");
+        var registered = new Chromosome().getGenes();
+        var registeredIds = registered.keySet().stream().map(ResourceLocation::toString).collect(java.util.stream.Collectors.toSet());
         for (String key : Set.of("primary", "secondary")) {
             CompoundTag raw = data.getCompound(key);
-            var registered = new Chromosome().getGenes();
-            require(raw.getAllKeys().equals(registered.keySet().stream().map(ResourceLocation::toString).collect(java.util.stream.Collectors.toSet())), "Bee chromosome must contain exactly registered genes");
+            require(raw.getAllKeys().equals(registeredIds), "Bee chromosome must contain exactly registered genes");
             for (String gene : raw.getAllKeys()) {
                 typed(raw, gene, Tag.TAG_COMPOUND);
                 CompoundTag fields = raw.getCompound(gene);
@@ -53,8 +60,14 @@ final class BeeInheritance {
                 typed(fields, "dominant", Tag.TAG_BYTE);
                 require(fields.getByte("dominant") == 0 || fields.getByte("dominant") == 1, "Invalid dominance flag");
                 require(fields.contains("data"), "Missing gene data");
-                bounded(fields.get("data"), 0);
+                if (gene.equals(com.accbdd.complicated_bees.bees.gene.GeneFertility.ID.toString())) validateFertility(fields);
             }
+            typed(raw.getCompound(GeneSpecies.ID.toString()), "data", Tag.TAG_STRING);
+        }
+        // sizeInBytes walks tags recursively: check depth, shape and field bounds first.
+        require(data.sizeInBytes() <= 14000, "Bee genome too large");
+        for (String key : Set.of("primary", "secondary")) {
+            CompoundTag raw = data.getCompound(key);
             CompoundTag species = raw.getCompound(GeneSpecies.ID.toString());
             typed(species, "data", Tag.TAG_STRING);
             ResourceLocation location = ResourceLocation.tryParse(species.getString("data"));
@@ -77,7 +90,14 @@ final class BeeInheritance {
         return out;
     }
 
-    private static void bounded(Tag tag, int depth) {
+    static void validateFertility(CompoundTag fields) {
+        typed(fields, "data", Tag.TAG_INT);
+        int count = fields.getInt("data");
+        // Complicated Bees 8277762's authored chromosomes use 1–4 drones per brood.
+        require(count >= 1 && count <= 4, "Bee fertility must be between 1 and 4");
+    }
+
+    static void bounded(Tag tag, int depth) {
         require(depth <= 3, "Gene nesting exceeds limit");
         if (tag instanceof NumericTag number) require(Double.isFinite(number.getAsDouble()) && Math.abs(number.getAsDouble()) <= 100000, "Unbounded gene value");
         else if (tag instanceof StringTag string) require(string.getAsString().length() <= 256, "Gene string too long");
@@ -88,7 +108,10 @@ final class BeeInheritance {
         else if (tag instanceof CompoundTag compound) {
             // Some native genes serialize structured data. Canonical roundtrip below is the whitelist.
             require(compound.getAllKeys().size() <= 16, "Too many gene fields");
-            for (String key : compound.getAllKeys()) bounded(compound.get(key), depth + 1);
+            for (String key : compound.getAllKeys()) {
+                require(key.length() <= 256, "Gene field name exceeds limit");
+                bounded(compound.get(key), depth + 1);
+            }
         } else throw invalid("Unsupported gene data type");
     }
 }

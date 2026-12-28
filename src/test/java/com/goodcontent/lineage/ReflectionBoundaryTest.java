@@ -33,13 +33,24 @@ final class ReflectionBoundaryTest {
     }
 
     @Test void compiledProductionClassesDoNotReferenceReflection() throws Exception {
-        try (var files = Files.walk(Path.of("build/classes"))) {
+        Path root = Path.of("build/classes");
+        try (var files = Files.walk(root)) {
             for (Path file : files.filter(Files::isRegularFile)
-                    .filter(path -> path.toString().endsWith(".class") && !path.toString().contains("/test/"))
+                    .filter(path -> path.getFileName().toString().endsWith(".class") && !hasTestSourceSet(root.relativize(path)))
                     .toList()) {
                 String bytecode = new String(Files.readAllBytes(file), java.nio.charset.StandardCharsets.ISO_8859_1);
                 for (String marker : BINARY_MARKERS) assertFalse(bytecode.contains(marker), file + ": " + marker);
             }
         }
+    }
+
+    @Test void classExclusionUsesSourceSetPathComponents() {
+        org.junit.jupiter.api.Assertions.assertTrue(hasTestSourceSet(Path.of("java", "test", "com", "ReflectionBoundaryTest.class")));
+        org.junit.jupiter.api.Assertions.assertTrue(hasTestSourceSet(Path.of("kotlin", "test", "Example.class")));
+        assertFalse(hasTestSourceSet(Path.of("java", "main", "com", "test", "Production.class")));
+    }
+
+    private static boolean hasTestSourceSet(Path relative) {
+        return relative.getNameCount() >= 3 && relative.getName(1).toString().equals("test");
     }
 }

@@ -32,6 +32,7 @@ public final class AxiomVisualHarness {
     private static boolean installed;
     private static int round, settleTicks, titleTicks;
     private static String pending;
+    private static String pendingIteration;
     private static boolean standaloneInstalled, autoRequested;
     private static final boolean STANDALONE = Boolean.getBoolean("world_axioms.visualStandalone");
     private static WorldAxiomScreen screen;
@@ -94,15 +95,18 @@ public final class AxiomVisualHarness {
         String iteration = label("world_axioms.visualIteration", "baseline");
         int scene = Integer.getInteger("world_axioms.visualScene", 1);
         autoRequested = true;
-        request(scene, "axiom-" + iteration + "-" + nonce);
+        request(scene, "axiom-" + iteration + "-" + nonce, iteration);
     }
     public static void request(int requestedRound, String name) {
+        request(requestedRound, name, label("world_axioms.visualIteration", "manual"));
+    }
+    private static void request(int requestedRound, String name, String iteration) {
         projection(requestedRound); // Validate before replacing any pending capture.
         if (pending != null) throw new IllegalStateException("An Axiom presentation capture is already pending");
         if (name == null || !name.matches("[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}"))
             throw new IllegalArgumentException("Invalid capture filename");
         if (!installed) { MinecraftForge.EVENT_BUS.register(AxiomVisualHarness.class); installed = true; }
-        round = requestedRound; pending = name.endsWith(".png") ? name : name + ".png";
+        round = requestedRound; pending = name.endsWith(".png") ? name : name + ".png"; pendingIteration = iteration;
         settleTicks = 0; screen = null;
         System.out.println("AXIOM_VISUAL presentation-only request round=" + round + " file=" + pending);
     }
@@ -134,7 +138,7 @@ public final class AxiomVisualHarness {
             evidence.addProperty("standalone",STANDALONE);
             evidence.addProperty("world_present",mc.level != null);
             evidence.addProperty("scene",round);
-            evidence.addProperty("iteration",label("world_axioms.visualIteration","manual"));
+            evidence.addProperty("iteration",pendingIteration);
             evidence.addProperty("source_revision_label",label("world_axioms.visualSourceRevision","unspecified"));
             evidence.addProperty("screen_class_sha256",screenClassHash());
             evidence.addProperty("gui_width",mc.getWindow().getGuiScaledWidth());
@@ -142,11 +146,11 @@ public final class AxiomVisualHarness {
             evidence.addProperty("framebuffer_width",pixelWidth);
             evidence.addProperty("framebuffer_height",pixelHeight);
             evidence.addProperty("screen","WorldAxiomScreen");
-            evidence.addProperty("nodes",24);
+            evidence.addProperty("nodes",com.goodcontent.lineage.worldshaping.AxiomCatalog.nodes().size());
             evidence.addProperty("status","requested");
             Files.writeString(metadata,evidence + "\n",StandardCharsets.UTF_8,StandardOpenOption.CREATE_NEW);
         } catch (Exception failure) { throw new IllegalStateException("Axiom presentation evidence setup failed",failure); }
-        pending = null;
+        pending = null; pendingIteration = null;
         // Screenshot.grab schedules its writer. Existence alone is NOT a completion signal.
         Screenshot.grab(mc.gameDirectory,fileName,mc.getMainRenderTarget(), message -> {
             try {

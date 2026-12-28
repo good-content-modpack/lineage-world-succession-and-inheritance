@@ -41,12 +41,13 @@ public abstract class WorldAxiomCauldronWaterMixin {
                 && !id.equals("kubejs:world_axioms/chalk_covenant/white_impure")) return;
         BlockEntity self = (BlockEntity) (Object) this;
         if (self.getLevel() == null || self.getLevel().isClientSide || getCrafted()) return;
-        FluidStack water = getFluidStack();
-        if (water.getFluid() != Fluids.WATER || recipe.getLiquid().getFluid() != Fluids.WATER
-                || recipe.getLiquidOutput().getFluid() != Fluids.WATER || recipe.getFluidLevelsConsumed() != 250) {
+        if (recipe.getLiquid().getFluid() != Fluids.WATER || recipe.getLiquidOutput().getFluid() != Fluids.WATER
+                || recipe.getFluidLevelsConsumed() != 250) {
             worldAxioms$LOGGER.error("Refusing unexpected scoped cauldron fluid contract: {}", id);
             return;
         }
+        FluidStack water = getFluidStack();
+        if (water.isEmpty() || water.getFluid() != Fluids.WATER) return; // The native failed attempt is not a broken recipe.
         worldAxioms$beforeWater = water.getAmount();
         worldAxioms$beforeOutput = ((Container) self).getItem(8).copy();
     }

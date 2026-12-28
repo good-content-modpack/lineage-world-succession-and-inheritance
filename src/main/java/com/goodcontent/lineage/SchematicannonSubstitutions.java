@@ -2,6 +2,7 @@ package com.goodcontent.lineage;
 
 import com.simibubi.create.content.schematics.cannon.SchematicannonBlockEntity;
 import com.simibubi.create.content.schematics.requirement.ItemRequirement;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.BlockItem;
@@ -24,13 +25,23 @@ public final class SchematicannonSubstitutions {
 
     public record Row(ResourceLocation source, int required, int available, ResourceLocation target,
                       int fallbackAvailable, int fallbackNeeded, int covered, int uncovered) {}
-    record FallbackDemand(ResourceLocation source, ResourceLocation target, int shortage) {}
-    record FallbackAllocation(int available, int covered) {}
+    record FallbackUpperBound(int sharedPool, int maximumCover) {}
+
+    /** One position's prospective state and charge; the printer's original block reader is never changed. */
+    public record Attempt(BlockPos position, BlockState original, BlockState placement, ResourceLocation source,
+                          ResourceLocation target, ItemRequirement.StackRequirement charge, java.util.UUID author) {
+        public boolean matches(BlockPos pos, BlockState state) {
+            return position.equals(pos) && original == state;
+        }
+    }
 
     private SchematicannonSubstitutions() {}
 
     public static boolean eligible(BlockState state) {
-        if (state == null || state.isAir() || !state.getFluidState().isEmpty() || state.hasBlockEntity()) return false;
+        if (state == null || state.isAir() || !state.getFluidState().isEmpty() || state.hasBlockEntity()
+                || state.getOptionalValue(net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED).orElse(false)
+                || state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.DOUBLE_BLOCK_HALF)
+                || state.hasProperty(net.minecraft.world.level.block.state.properties.BlockStateProperties.BED_PART)) return false;
         if (!(state.getBlock().asItem() instanceof BlockItem)) return false;
         return simpleRequirement(ItemRequirement.of(state, null)) != null;
     }
@@ -61,46 +72,43 @@ public final class SchematicannonSubstitutions {
         return targetProperty.getValue(value).map(parsed -> target.setValue(targetProperty, parsed)).orElse(target);
     }
 
-    public static boolean available(SchematicannonBlockEntity cannon, ItemRequirement.StackRequirement requirement) {
-        return availableCount(cannon, requirement) >= requirement.stack.getCount();
+    public static boolean canPay(SchematicannonBlockEntity cannon, ItemRequirement.StackRequirement requirement,
+                                 int nativeReserve) {
+        return canPay(() -> cannon.attachedInventories.stream().map(optional -> optional.orElse(null)).iterator(), requirement, nativeReserve);
     }
 
-    public static int availableCount(SchematicannonBlockEntity cannon, ItemRequirement.StackRequirement requirement) {
-        cannon.findInventories();
-        int found = 0;
-        for (var optional : cannon.attachedInventories) {
-            IItemHandler inventory = optional.orElse(null);
+    static boolean canPay(Iterable<IItemHandler> inventories, ItemRequirement.StackRequirement requirement, int nativeReserve) {
+        if (nativeReserve < 0) return false;
+        long remaining = (long) nativeReserve + requirement.stack.getCount();
+        for (IItemHandler inventory : inventories) {
             if (inventory == null) continue;
             for (int slot = 0; slot < inventory.getSlots(); slot++) {
-                ItemStack extracted = inventory.extractItem(slot, Integer.MAX_VALUE, true);
-                if (requirement.matches(extracted)) found += extracted.getCount();
+                ItemStack stack = inventory.getStackInSlot(slot);
+                if (stack.isEmpty() || !requirement.matches(stack)) continue;
+                ItemStack extracted = inventory.extractItem(slot, (int) Math.min(remaining, stack.getCount()), true);
+                if (requirement.matches(extracted)) remaining -= extracted.getCount();
+                if (remaining <= 0) return true;
             }
         }
-        return found;
+        return false;
     }
 
     public static int nativeRequirement(SchematicannonBlockEntity cannon, Item item) {
-        return cannon.checklist.required.getOrDefault(item, 0);
+        return cannon.checklist.required.getInt(item);
     }
 
     public static List<Row> evaluate(SchematicannonBlockEntity cannon,
                                      Map<ResourceLocation, ResourceLocation> substitutions) {
-        Map<Item, Integer> required = new LinkedHashMap<>();
-        cannon.checklist.required.forEach((item, count) -> required.put(item, count.intValue()));
-        Map<Item, Integer> gathered = new LinkedHashMap<>();
-        cannon.checklist.gathered.forEach((item, count) -> gathered.put(item, count.intValue()));
-        List<PendingRow> pending = new ArrayList<>();
-        required.entrySet().stream().sorted(Comparator.comparing(entry -> BuiltInRegistries.ITEM.getKey(entry.getKey()).toString()))
-                .limit(MAX_ROWS).forEach(entry -> {
-                    if (!(entry.getKey() instanceof BlockItem sourceItem)) return;
-                    BlockState sourceState = sourceItem.getBlock().defaultBlockState();
-                    if (!eligible(sourceState)) return;
+        var required = cannon.checklist.required;
+        var gathered = cannon.checklist.gathered;
+        List<PendingRow> pending = boundedRows(required.object2IntEntrySet(),
+                entry -> entry.getKey() instanceof BlockItem ? BuiltInRegistries.ITEM.getKey(entry.getKey()).toString() : null,
+                entry -> {
+                    BlockItem sourceItem = (BlockItem) entry.getKey();
+                    if (entry.getIntValue() <= 0 || !eligible(sourceItem.getBlock().defaultBlockState())) return null;
                     ResourceLocation source = BuiltInRegistries.BLOCK.getKey(sourceItem.getBlock());
-                    int need = entry.getValue();
-                    int have = gathered.getOrDefault(entry.getKey(), 0);
-                    int shortage = Math.max(0, need - have);
-                    ResourceLocation target = substitutions.get(source);
-                    pending.add(new PendingRow(source, need, have, target, shortage));
+                    int need = entry.getIntValue(), have = gathered.getInt(sourceItem);
+                    return new PendingRow(source, need, have, substitutions.get(source), Math.max(0, need - have));
                 });
 
         Map<ResourceLocation, Integer> surplus = new LinkedHashMap<>();
@@ -108,35 +116,38 @@ public final class SchematicannonSubstitutions {
             if (row.target == null || surplus.containsKey(row.target)) continue;
             Block targetBlock = BuiltInRegistries.BLOCK.get(row.target);
             Item targetItem = targetBlock.asItem();
-            int targetNativeNeed = required.getOrDefault(targetItem, 0);
-            surplus.put(row.target, Math.max(0, gathered.getOrDefault(targetItem, 0) - targetNativeNeed));
+            int targetNativeNeed = required.getInt(targetItem);
+            surplus.put(row.target, Math.max(0, gathered.getInt(targetItem) - targetNativeNeed));
         }
-        List<FallbackDemand> demands = pending.stream().filter(row -> row.target != null)
-                .map(row -> new FallbackDemand(row.source, row.target, row.shortage)).toList();
-        Map<ResourceLocation, FallbackAllocation> allocated = allocateFallbackCoverage(surplus, demands);
         List<Row> rows = new ArrayList<>();
         for (PendingRow row : pending) {
-            FallbackAllocation allocation = allocated.get(row.source);
-            int fallbackAvailable = allocation == null ? 0 : allocation.available;
-            int covered = allocation == null ? 0 : allocation.covered;
-            rows.add(new Row(row.source, row.need, row.have, row.target, fallbackAvailable, row.shortage,
-                    covered, row.shortage - covered));
+            var preview = fallbackUpperBound(row.shortage, surplus.getOrDefault(row.target, 0));
+            rows.add(new Row(row.source, row.need, row.have, row.target, preview.sharedPool(), row.shortage,
+                    preview.maximumCover(), row.shortage - preview.maximumCover()));
         }
         return List.copyOf(rows);
     }
 
-    /** Allocates each target's native-reserved surplus once, in stable source-ID order. */
-    static Map<ResourceLocation, FallbackAllocation> allocateFallbackCoverage(Map<ResourceLocation, Integer> surplus,
-                                                                                List<FallbackDemand> demands) {
-        Map<ResourceLocation, Integer> remaining = new LinkedHashMap<>(surplus);
-        Map<ResourceLocation, FallbackAllocation> result = new LinkedHashMap<>();
-        demands.stream().sorted(Comparator.comparing(demand -> demand.source().toString())).forEach(demand -> {
-            int available = Math.max(0, remaining.getOrDefault(demand.target(), 0));
-            int covered = Math.min(Math.max(0, demand.shortage()), available);
-            remaining.put(demand.target(), available - covered);
-            result.put(demand.source(), new FallbackAllocation(available, covered));
-        });
-        return Map.copyOf(result);
+    /** The item checklist cannot promise placement eligibility or which source will print first. */
+    static FallbackUpperBound fallbackUpperBound(int shortage, int pool) {
+        int shared = Math.max(0, pool);
+        return new FallbackUpperBound(shared, Math.min(Math.max(0, shortage), shared));
+    }
+
+    private record Ranked<R>(String key, R row) {}
+    static <T, R> List<R> boundedRows(Iterable<T> inputs, java.util.function.Function<T, String> sortKey,
+                                      java.util.function.Function<T, R> admit) {
+        Comparator<Ranked<R>> order = Comparator.comparing(Ranked::key);
+        var best = new java.util.PriorityQueue<Ranked<R>>(MAX_ROWS, order.reversed());
+        for (T input : inputs) {
+            String key = sortKey.apply(input);
+            if (key == null || best.size() == MAX_ROWS && key.compareTo(best.peek().key()) >= 0) continue;
+            R row = admit.apply(input);
+            if (row == null) continue;
+            if (best.size() == MAX_ROWS) best.remove();
+            best.add(new Ranked<>(key, row));
+        }
+        return best.stream().sorted(order).map(Ranked::row).toList();
     }
 
     private record PendingRow(ResourceLocation source, int need, int have, ResourceLocation target, int shortage) {}

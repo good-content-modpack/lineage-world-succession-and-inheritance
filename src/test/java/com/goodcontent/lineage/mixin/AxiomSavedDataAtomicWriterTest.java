@@ -15,23 +15,41 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.StringTag;
 import net.minecraft.world.level.saveddata.SavedData;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /** Actual NBT/filesystem writer checks only. No Mixin bootstrap, native clock, calendar, season or restart claim. */
 public final class AxiomSavedDataAtomicWriterTest {
+    @TempDir Path lab;
     private static int assertions;
-    @Test void nativeNbtAndAtomicFilesystemContract() throws Exception { runChecks(); }
-    public static void main(String[] args) throws Exception { runChecks(); }
+    @Test void nativeNbtAndAtomicFilesystemContract() throws Exception { runChecks(lab); }
+
+    @Test void posixDenialPreservesExistingReceipt() throws Exception {
+        Assumptions.assumeTrue(Files.getFileStore(lab).supportsFileAttributeView("posix"), "POSIX permissions unavailable");
+        SharedConstants.tryDetectVersion();
+        Path baseline = lab.resolve("baseline.dat");
+        PayloadData data = new PayloadData(); data.setDirty(); data.save(baseline.toFile());
+        runDenial(lab, Files.readAllBytes(baseline), NbtIo.readCompressed(baseline.toFile()), true);
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path root = Path.of(System.getProperty("user.home"), ".tmp", "axiom-saveddata-writer-" + UUID.randomUUID());
+        Files.createDirectories(root);
+        runChecks(root);
+        Path atomic = root.resolve("atomic.dat");
+        runDenial(root, Files.readAllBytes(atomic), NbtIo.readCompressed(atomic.toFile()), false);
+        assertNoPartials(root);
+        System.out.println("PASS writer-only assertions=" + assertions + " evidence=" + root);
+    }
 
     private static void check(boolean condition, String message) {
         assertions++;
         if (!condition) throw new AssertionError(message);
     }
-    private static void runChecks() throws Exception {
+    private static void runChecks(Path root) throws Exception {
         SharedConstants.tryDetectVersion();
         assertions = 0;
-        Path root = Path.of(System.getProperty("user.home"), ".tmp", "axiom-saveddata-writer-" + UUID.randomUUID());
-        Files.createDirectories(root);
         Path vanilla = root.resolve("vanilla.dat"), atomic = root.resolve("atomic.dat");
         PayloadData baseline = new PayloadData(); baseline.setDirty(); baseline.save(vanilla.toFile());
         check(baseline.calls == 1 && !baseline.isDirty(), "Native baseline must actually serialize once");
@@ -72,12 +90,17 @@ public final class AxiomSavedDataAtomicWriterTest {
         check(Files.readString(blocked).equals("regular file, not a directory"), "Filesystem failure must not truncate the blocking file");
         check(Arrays.equals(before, Files.readAllBytes(atomic)), "Other valid receipt files must remain untouched");
 
+        assertNoPartials(root);
+    }
+
+    private static void runDenial(Path root, byte[] before, CompoundTag nativeRoot, boolean allowAssumption) throws Exception {
         // Actual non-root POSIX denial exercises preservation of an existing target, before any rename.
         Path protectedDir = root.resolve("protected"); Files.createDirectory(protectedDir);
         Path prior = protectedDir.resolve("receipt.dat"); Files.write(prior, before);
         Set<PosixFilePermission> permissions = Files.getPosixFilePermissions(protectedDir);
         try {
             Files.setPosixFilePermissions(protectedDir, Set.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_EXECUTE));
+            if (allowAssumption) Assumptions.assumeFalse(Files.isWritable(protectedDir), "Process can bypass POSIX denial");
             check(!Files.isWritable(protectedDir), "Writer test must run as lane user, not a privileged bypass");
             PayloadData denied = new PayloadData(); denied.setDirty();
             try {
@@ -89,10 +112,13 @@ public final class AxiomSavedDataAtomicWriterTest {
             check(Arrays.equals(before, Files.readAllBytes(prior)), "Denied staging must preserve the prior complete compressed NBT bytes");
             check(NbtIo.readCompressed(prior.toFile()).equals(nativeRoot), "Prior receipt must still decode with actual native NBT reader");
         } finally { Files.setPosixFilePermissions(protectedDir, permissions); }
+        assertNoPartials(root);
+    }
+
+    private static void assertNoPartials(Path root) throws IOException {
         try (var files = Files.walk(root)) {
             check(files.noneMatch(path -> path.getFileName().toString().endsWith(".partial")), "Normal/failed staging must not leave incomplete temporary files");
         }
-        System.out.println("PASS writer-only assertions=" + assertions + " evidence=" + root);
     }
 
     private static final class PayloadData extends SavedData {

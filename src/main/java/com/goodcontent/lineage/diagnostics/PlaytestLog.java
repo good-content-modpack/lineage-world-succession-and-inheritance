@@ -53,7 +53,8 @@ public final class PlaytestLog {
     private final LongSupplier clock;
     private final String focusDimension, focusSubject, focusPos;
     private final boolean validFocus;
-    private final Map<String, Long> reasons = new LinkedHashMap<>();
+    private record Reason(String category, String event, String code) {}
+    private final Map<Reason, Long> reasons = new LinkedHashMap<>();
     private double tokens = 20;
     private long refill, windowStart, attempted, emitted, suppressed, overflow;
     private long traceStart;
@@ -155,7 +156,7 @@ public final class PlaytestLog {
             }
         }
         attempted++;
-        String key = code(category) + "." + code(event) + ":" + code(reason);
+        var key = new Reason(code(category), code(event), code(reason));
         if (reasons.containsKey(key)) reasons.put(key, reasons.get(key) + 1);
         else if (reasons.size() < 256) reasons.put(key, 1L);
         else overflow++;
@@ -175,15 +176,23 @@ public final class PlaytestLog {
     }
     private void flush(String side, long now) {
         if (attempted > 0 && sink.enabled("summary", "DEBUG")) {
+            String header = base("logging.summary", new Context(side, "", -1, "", ""), "observed", "window");
             StringBuilder detail = new StringBuilder(fields("attempted", attempted, "emitted", emitted,
                 "suppressed", suppressed, "overflow", overflow, "keys", reasons.size()));
+            int reserve = fields("other_reasons", attempted).length();
             int shown = 0; long other = 0;
-            for (Map.Entry<String, Long> entry : reasons.entrySet()) {
-                if (shown++ < 8) detail.append(fields("count." + entry.getKey(), entry.getValue()));
-                else other += entry.getValue();
+            for (Map.Entry<Reason, Long> entry : reasons.entrySet()) {
+                var key = entry.getKey();
+                String prefix = "reason" + shown + "_";
+                String row = fields(prefix + "category", key.category(), prefix + "event", key.event(),
+                    prefix + "code", key.code(), prefix + "count", entry.getValue());
+                if (shown < 8 && header.length() + detail.length() + row.length() + reserve <= MAX_RECORD) {
+                    detail.append(row);
+                    shown++;
+                } else other += entry.getValue();
             }
             detail.append(fields("other_reasons", other));
-            sink.write("summary", "DEBUG", bounded(base("logging.summary", new Context(side, "", -1, "", ""), "observed", "window") + detail));
+            sink.write("summary", "DEBUG", header + detail);
         }
         attempted = emitted = suppressed = overflow = 0;
         reasons.clear(); windowStart = now;
@@ -236,7 +245,21 @@ public final class PlaytestLog {
         }
         return out.toString();
     }
-    private static String bounded(String value) { return value.length() <= MAX_RECORD ? value : value.substring(0, MAX_RECORD - 15) + " truncated=true"; }
+    private static String bounded(String value) {
+        if (value.length() <= MAX_RECORD) return value;
+        String suffix = " truncated=true";
+        int limit = MAX_RECORD - suffix.length(), lastBoundary = 0;
+        boolean quoted = false, escaped = false;
+        // Stop before an incomplete field, never in the middle of a quoted value or escape.
+        for (int i = 0; i <= limit; i++) {
+            char ch = value.charAt(i);
+            if (escaped) { escaped = false; continue; }
+            if (quoted && ch == '\\') { escaped = true; continue; }
+            if (ch == '"') quoted = !quoted;
+            else if (!quoted && ch == ' ') lastBoundary = i;
+        }
+        return value.substring(0, lastBoundary).stripTrailing() + suffix;
+    }
     private static boolean validPosition(String value) {
         String[] parts = value.split(",", -1);
         if (parts.length != 3) return false;

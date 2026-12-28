@@ -21,7 +21,9 @@ public final class PlaytestDiagnostics {
     @Mod.EventBusSubscriber(modid = "lineage", value = net.minecraftforge.api.distmarker.Dist.CLIENT)
     public static final class ClientLifecycle {
         @SubscribeEvent public static void disconnect(net.minecraftforge.client.event.ClientPlayerNetworkEvent.LoggingOut event) {
-            LOG.reset("client");
+            PrestigeClientState.disconnect(event.getConnection());
+            // Native detail producers are server-owned, including in an integrated server JVM.
+            // Only ServerStopped may retire their summary and counters.
         }
     }
 

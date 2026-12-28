@@ -1,6 +1,7 @@
 package com.goodcontent.lineage.worldshaping.client;
 
 import com.goodcontent.lineage.worldshaping.AxiomCatalog;
+import com.goodcontent.lineage.worldshaping.AxiomRequestOrdering;
 import com.goodcontent.lineage.worldshaping.AxiomView;
 import com.goodcontent.lineage.worldshaping.WorldAxiomNetwork;
 import com.goodcontent.lineage.worldshaping.WorldAxiomService;
@@ -27,24 +28,54 @@ public final class WorldAxiomScreen extends Screen {
     private boolean inspector, tools;
     private int archiveBook, archivePage;
     private String[][] archiveDraft;
+    private AxiomView.Basis archiveBase;
+    private boolean archiveDirty, savingArchive;
     private EditBox archiveField;
-    private String pending = "";
-    private String claimKind = "monument", claimCurrency = "impact";
+    private long pending, lastResponse;
+    private AxiomView.Basis lastGood;
+    private String armedDiscard = "";
+    private String claimKind, claimCurrency;
+    private long claimDefaultsGeneration = Long.MIN_VALUE;
+    private static final String[] MAP_KINDS = {"monument", "mansion", "mineshaft", "fortress"};
     private static final String[] CURRENCIES = {"impact", "tempo", "work", "mobility", "endurance", "robustness", "renewal", "control"};
     private final Screen returnTo;
 
     public WorldAxiomScreen(AxiomView view) {
         super(Component.literal("World Axioms"));
         this.view = view;
+        setClaimDefaults(view);
+        this.lastGood = view.loaded() ? view.basis() : null;
+        this.lastResponse = view.response();
         this.returnTo = net.minecraft.client.Minecraft.getInstance().screen;
     }
 
     public void update(AxiomView next) {
-        if (next.generation() < view.generation() || (next.generation() == view.generation() && next.revision() < view.revision())) return;
-        view = next;
-        pending = "";
-        waitingTicks = 0;
-        if (minecraft != null && font != null) rebuild();
+        boolean settles = AxiomRequestOrdering.settles(pending, next.response());
+        boolean accepts = AxiomRequestOrdering.accepts(lastGood, lastResponse, next);
+        if (settles) { pending = 0; waitingTicks = 0; }
+        if (accepts) {
+            if (next.loaded()) lastGood = next.basis();
+            lastResponse = Math.max(lastResponse, next.response());
+            armedDiscard = "";
+            if (archiveDraft != null && ((!archiveDirty && !next.basis().equals(archiveBase))
+                    || (settles && savingArchive && next.loaded() && next.error().isEmpty()))) resetArchiveDraft();
+            if (next.loaded() && claimDefaultsGeneration != next.generation()) setClaimDefaults(next);
+            view = next;
+        }
+        if (settles) savingArchive = false;
+        if ((accepts || settles) && minecraft != null && font != null) rebuild();
+    }
+
+    private void setClaimDefaults(AxiomView source) {
+        claimKind = defaultClaim(source, "cartographers_memory", "kind", MAP_KINDS);
+        claimCurrency = defaultClaim(source, "font_atlas", "currency", CURRENCIES);
+        if (source.loaded()) claimDefaultsGeneration = source.generation();
+    }
+
+    static String defaultClaim(AxiomView source, String id, String key, String[] options) {
+        String value = source.activeConfiguration().getCompound(id).getString(key);
+        return java.util.Arrays.asList(options).contains(value) ? value
+                : com.goodcontent.lineage.worldshaping.AxiomConfiguration.defaults(id).get(key);
     }
 
     @Override protected void init() { rebuild(); }
@@ -55,8 +86,16 @@ public final class WorldAxiomScreen extends Screen {
         for (int i = 0; i < labelWidths.length; i++) labelWidths[i] = (int) Math.ceil(font.width(AxiomCatalog.nodes().get(i).label()) * ATLAS_LABEL_SCALE);
         atlasLabels = AxiomLayout.labels(layout, labelWidths, 8);
         int footer = height - 31;
-        button("Refresh", width - 150, footer, 66, () -> { pending = ""; WorldAxiomNetwork.refresh(); });
+        button("Refresh", width - 150, footer, 66, () -> submit(WorldAxiomNetwork::refresh)).active = pending == 0;
         button("Done", width - 78, footer, 60, this::onClose);
+        if (!view.loaded() && !view.discardToken().isEmpty()) {
+            boolean confirmed = armedDiscard.equals(view.discardToken());
+            button(confirmed ? "Confirm discard invalid draft" : "Discard invalid draft…", (width - 180) / 2, 67, 180, () -> {
+                if (armedDiscard.equals(view.discardToken())) submit(() -> WorldAxiomNetwork.discardInvalid(view));
+                else { armedDiscard = view.discardToken(); rebuild(); }
+            }).active = pending == 0;
+            return;
+        }
         if (tools) { buildTools(); return; }
         boolean showMap = !layout.stacked() || !inspector;
         if (showMap) {
@@ -109,10 +148,10 @@ public final class WorldAxiomScreen extends Screen {
         boolean chosen = view.selected().contains(node.id());
         int y = r.bottom() - 27;
         Button toggle = button(chosen ? "Release point" : "Allocate · 1 point", r.x() + 9, y, r.width() - 18, () -> {
-            pending = node.id(); waitingTicks = 0; WorldAxiomNetwork.toggle(node.id()); rebuild();
+            submit(() -> WorldAxiomNetwork.toggle(view, node.id()));
         });
         toggle.active = mutable() && (chosen || view.selected().size() < view.budget());
-        toggle.setTooltip(Tooltip.create(Component.literal(!view.operator() ? "Operator permission required." : view.locked() ? "This draft is sealed." : !pending.isEmpty() ? "Waiting for server confirmation." : !chosen && view.selected().size() >= view.budget() ? "No points remain. Release any other axiom; there are no prerequisites." : "Edits the next-generation draft, not the living world.")));
+        toggle.setTooltip(Tooltip.create(Component.literal(!view.operator() ? "Operator permission required." : view.locked() ? "This draft is sealed." : pending != 0 ? "Waiting for server confirmation." : !chosen && view.selected().size() >= view.budget() ? "No points remain. Release any other axiom; there are no prerequisites." : "Edits the next-generation draft, not the living world.")));
         if (layout.stacked()) button("< Atlas", 18, height - 31, 72, () -> { inspector = false; rebuild(); });
         if (!WorldAxiomService.available(node.id())) {
             if (!chosen) {
@@ -133,7 +172,7 @@ public final class WorldAxiomScreen extends Screen {
     private void addConfigurationWidgets(AxiomCatalog.Node node, AxiomLayout.Rect r) {
         if (!hasTools(node.id())) return;
         button("Configuration / inheritance", r.x() + 9, r.bottom() - 51, r.width() - 18, () -> {
-            tools = true; archiveDraft = null; archiveField = null; archiveBook = archivePage = 0; rebuild();
+            tools = true; resetArchiveDraft(); archiveField = null; archiveBook = archivePage = 0; rebuild();
         });
     }
     private void buildTools() {
@@ -151,8 +190,7 @@ public final class WorldAxiomScreen extends Screen {
             }
             case "founders_exchange" -> choice(x,y,w,"currency", CURRENCIES);
             case "cartographers_memory" -> button("Map: " + claimKind + " >", x,y,w, () -> {
-                String[] kinds = {"monument", "mansion", "mineshaft", "fortress"};
-                claimKind = kinds[(java.util.Arrays.asList(kinds).indexOf(claimKind) + 1) % kinds.length]; rebuild();
+                claimKind = MAP_KINDS[(java.util.Arrays.asList(MAP_KINDS).indexOf(claimKind) + 1) % MAP_KINDS.length]; rebuild();
             });
             case "font_atlas" -> button("Font: " + claimCurrency + " >", x,y,w, () -> {
                 claimCurrency = CURRENCIES[(java.util.Arrays.asList(CURRENCIES).indexOf(claimCurrency) + 1) % CURRENCIES.length]; rebuild();
@@ -161,7 +199,7 @@ public final class WorldAxiomScreen extends Screen {
             default -> { }
         }
         if (inherited(id)) {
-            Button nominate = button("Nominate aimed animal / held item", x,y,w, () -> submit(() -> WorldAxiomNetwork.nominate(id)));
+            Button nominate = button("Nominate aimed animal / held item", x,y,w, () -> submit(() -> WorldAxiomNetwork.nominate(view, id)));
             nominate.active = mutable() && view.selected().contains(id);
             nominate.setTooltip(Tooltip.create(Component.literal("The server captures and validates the actual animal or held item. Draft nomination does not consume it.")));
         }
@@ -170,13 +208,18 @@ public final class WorldAxiomScreen extends Screen {
                 CompoundTag request = new CompoundTag();
                 if (id.equals("cartographers_memory")) request.putString("kind", claimKind);
                 if (id.equals("font_atlas")) request.putString("currency", claimCurrency);
-                submit(() -> WorldAxiomNetwork.claim(id, request));
+                submit(() -> WorldAxiomNetwork.claim(view, id, request));
             });
-            claim.active = view.operator() && pending.isEmpty() && view.active().contains(id);
+            claim.active = view.loaded() && view.operator() && pending == 0 && view.active().contains(id);
             claim.setTooltip(Tooltip.create(Component.literal("Server checks the active lineage and any prior receipt. This does not claim an editable draft or duplicate a prior claim.")));
         }
     }
-    private void submit(Runnable action) { pending = AxiomCatalog.nodes().get(selected).id(); waitingTicks = 0; action.run(); rebuild(); }
+    private void submit(java.util.function.LongSupplier action) {
+        armedDiscard = "";
+        pending = action.getAsLong(); waitingTicks = 0;
+        rebuild();
+    }
+    private void resetArchiveDraft() { archiveDraft = null; archiveBase = null; archiveDirty = false; }
     private void choice(int x, int y, int w, String key, String[] choices) {
         String id = AxiomCatalog.nodes().get(selected).id();
         CompoundTag config = view.configuration().getCompound(id);
@@ -184,7 +227,7 @@ public final class WorldAxiomScreen extends Screen {
         Button select = button(key + ": " + (current.isEmpty() ? "server default" : current) + "  >", x,y,w, () -> {
             int index = java.util.Arrays.asList(choices).indexOf(current);
             CompoundTag next = config.copy(); next.putString(key, choices[(index + 1) % choices.length]);
-            submit(() -> WorldAxiomNetwork.configure(id,next));
+            submit(() -> WorldAxiomNetwork.configure(view, id, next));
         });
         select.active = mutable() && view.selected().contains(id);
         select.setTooltip(Tooltip.create(Component.literal("Cycle: " + String.join(" / ", choices) + ". Server confirmation required.")));
@@ -192,6 +235,7 @@ public final class WorldAxiomScreen extends Screen {
     private void buildArchive() {
         if (archiveDraft == null) {
             archiveDraft = new String[5][4];
+            archiveBase = view.basis();
             CompoundTag config = view.configuration().getCompound("communal_archive");
             for (int b = 0; b < 5; b++) {
                 String value = config.getString(b == 0 ? "plaque" : "book" + b);
@@ -208,22 +252,35 @@ public final class WorldAxiomScreen extends Screen {
         archiveField = new EditBox(font, x, 127, w, 20, Component.literal(archiveBook == 0 ? "Plaque text" : "Book page text"));
         archiveField.setMaxLength(256);
         archiveField.setValue(archiveDraft[archiveBook][archivePage]);
-        archiveField.setEditable(mutable() && view.selected().contains("communal_archive"));
-        archiveField.setResponder(value -> archiveDraft[archiveBook][archivePage] = value);
+        boolean stale = archiveDirty && !archiveBase.equals(view.basis());
+        archiveField.setEditable(mutable() && !stale && view.selected().contains("communal_archive"));
+        archiveField.setResponder(value -> { archiveDraft[archiveBook][archivePage] = value; archiveDirty = true; });
         addRenderableWidget(archiveField);
-        Button save = button("Save", 108, height - 31, Math.max(40, width - 268), () -> {
+        Button save = button(stale ? "Reload draft" : "Save", 108, height - 31, Math.max(40, width - 268), () -> {
+            if (stale) {
+                minecraft.setScreen(new net.minecraft.client.gui.screens.ConfirmScreen(ok -> {
+                    if (ok) resetArchiveDraft();
+                    minecraft.setScreen(this);
+                }, Component.literal("Reload the server archive draft?"), Component.literal("Your unsaved text will be discarded.")));
+                return;
+            }
+            if (!AxiomRequestOrdering.canSaveArchive(archiveBase, view)) return;
             CompoundTag config = view.configuration().getCompound("communal_archive").copy();
             config.putString("plaque", archiveDraft[0][0]);
             for (int b = 1; b < 5; b++) {
-                int last = 3; while (last > 0 && archiveDraft[b][last].isEmpty()) last--;
-                config.putString("book" + b, String.join("\n", java.util.Arrays.copyOf(archiveDraft[b], last + 1)));
+                String key = "book" + b;
+                String original = config.getString(key);
+                String edited = com.goodcontent.lineage.worldshaping.world.ArchiveText.editedBook(original, archiveDraft[b]);
+                if (!edited.equals(original)) config.putString(key, edited);
             }
-            submit(() -> WorldAxiomNetwork.configure("communal_archive",config));
+            savingArchive = true;
+            submit(() -> WorldAxiomNetwork.configure(view, "communal_archive", config));
         });
-        save.active = mutable() && view.selected().contains("communal_archive");
+        save.active = mutable() && (stale || view.selected().contains("communal_archive"));
+        if (stale) save.setTooltip(Tooltip.create(Component.literal("Another edit changed the server draft. Reload before saving.")));
     }
 
-    private boolean mutable() { return view.operator() && !view.locked() && pending.isEmpty(); }
+    private boolean mutable() { return view.loaded() && view.operator() && !view.locked() && pending == 0; }
     private Button button(String text, int x, int y, int w, Runnable action) {
         return addRenderableWidget(Button.builder(Component.literal(text), b -> action.run()).bounds(x, y, w, 20).build());
     }
@@ -232,7 +289,7 @@ public final class WorldAxiomScreen extends Screen {
     }
 
     @Override public void tick() {
-        if (!pending.isEmpty() && ++waitingTicks == 200) { pending = ""; WorldAxiomNetwork.refresh(); rebuild(); }
+        if (pending != 0 && ++waitingTicks == 200) { savingArchive = false; submit(WorldAxiomNetwork::refresh); }
     }
     @Override public boolean isPauseScreen() { return false; }
     @Override public void onClose() { if (minecraft != null) minecraft.setScreen(returnTo == this ? null : returnTo); }
@@ -240,7 +297,8 @@ public final class WorldAxiomScreen extends Screen {
     @Override public void render(GuiGraphics g, int mouseX, int mouseY, float delta) {
         renderBackground(g);
         panel(g, layout.frame());
-        // Fine etched horizontal rules and a 24-notch allocation register.
+        int lawCount = AxiomCatalog.nodes().size();
+        // Fine etched horizontal rule and one allocation notch per available catalog entry.
         g.fill(18, 56, width - 18, 57, COPPER);
         if (width < 540) {
             g.drawString(font, "AXIOMS", 21, 20, LIGHT, false);
@@ -251,13 +309,13 @@ public final class WorldAxiomScreen extends Screen {
             g.pose().scale(1.35f, 1.35f, 1);
             g.drawString(font, "THE WORLD REMEMBERS", 0, 0, LIGHT, false);
             g.pose().popPose();
-            g.drawString(font, "24 INDEPENDENT AXIOMS / ONE POINT EACH", 21, 39, MUTED, false);
+            g.drawString(font, lawCount + " INDEPENDENT AXIOMS / ONE POINT EACH", 21, 35, MUTED, false);
         }
         String budget = view.selected().size() + " / " + view.budget() + " POINTS";
         g.drawString(font, budget, width - font.width(budget) - 23, 20, VERDIGRIS, false);
-        int barWidth = Math.min(5, (width / 2 - 24) / 24);
-        int start = width - 22 - 24 * (barWidth + 1);
-        for (int i = 0; i < 24; i++) g.fill(start + i * (barWidth + 1), 36, start + i * (barWidth + 1) + barWidth, 43,
+        int barWidth = Math.max(1, Math.min(5, (width / 2 - 24) / lawCount));
+        int start = width - 22 - lawCount * (barWidth + 1);
+        for (int i = 0; i < lawCount; i++) g.fill(start + i * (barWidth + 1), 36, start + i * (barWidth + 1) + barWidth, 43,
                 i < view.selected().size() ? VERDIGRIS : i < view.budget() ? COPPER : 0xff344145);
         if (tools) {
             String label = AxiomCatalog.nodes().get(selected).label();
@@ -266,16 +324,17 @@ public final class WorldAxiomScreen extends Screen {
             if ((!layout.stacked() || !inspector) && layout.radial()) { renderAtlas(g); renderNodeNames(g); }
             if (!layout.stacked() || inspector) renderDetails(g);
         }
-        String status = !view.error().isEmpty() ? view.error() : !pending.isEmpty() ? "Awaiting server confirmation…" : view.locked() ? "SEALED · Read only" : !view.operator() ? "OBSERVER · Read only" : "Independent axioms · next generation";
-        g.drawString(font, font.plainSubstrByWidth(status, width - 184), 20, height - 24, !view.error().isEmpty() ? 0xffffad91 : MUTED, false);
+        String status = !view.error().isEmpty() ? view.error() : pending != 0 ? "Awaiting server confirmation…" : view.locked() ? "SEALED · Read only" : !view.operator() ? "OBSERVER · Read only" : "Independent axioms · next generation";
+        var statusRow = AxiomLayout.statusRow(layout);
+        g.drawString(font, font.plainSubstrByWidth(status, statusRow.width()), statusRow.x(), statusRow.y(), !view.error().isEmpty() ? 0xffffad91 : MUTED, false);
         super.render(g, mouseX, mouseY, delta);
-        if (mouseY >= height - 34 && mouseX < width - 160) g.renderTooltip(font, Component.literal(status + "\nGeneration " + view.generation() + " · draft revision " + view.revision()), mouseX, mouseY);
+        if (statusRow.contains(mouseX, mouseY)) g.renderTooltip(font, Component.literal(status + "\nGeneration " + view.generation() + " · draft revision " + view.revision()), mouseX, mouseY);
     }
 
     private void renderAtlas(GuiGraphics g) {
         var r = layout.map();
         int cx = r.x() + r.width() / 2, cy = r.y() + r.height() / 2;
-        ring(g, cx, cy, 26, COPPER); ring(g, cx, cy, 29, 0xff3c4540);
+        g.drawManaged(() -> { ring(g, cx, cy, 26, COPPER); ring(g, cx, cy, 29, 0xff3c4540); });
         String remaining = Integer.toString(view.budget() - view.selected().size());
         g.drawString(font, remaining, cx - font.width(remaining) / 2, cy - 9, LIGHT, false);
         g.drawString(font, "FREE", cx - font.width("FREE") / 2, cy + 4, MUTED, false);
@@ -310,37 +369,37 @@ public final class WorldAxiomScreen extends Screen {
         panel(g, r);
         var node = AxiomCatalog.nodes().get(selected);
         int top = r.y() + 13;
-        if (!layout.stacked()) {
-            glyph(g, r.x() + 21, top + 9, node.id(), MINERAL[node.branch()]);
-            g.drawString(font, "0" + (node.branch() + 1) + " / " + shortBranch(node.branch()).toUpperCase(java.util.Locale.ROOT), r.x() + 39, top, MINERAL[node.branch()], false);
-        }
-        int labelY = top + (layout.stacked() ? 0 : 25);
         List<FormattedCharSequence> label = font.split(Component.literal(node.label()), r.width() - 24);
-        for (var line : label) { g.drawString(font, line, r.x() + 12, labelY, LIGHT, false); labelY += 11; }
-        g.drawString(font, view.selected().contains(node.id()) ? "ALLOCATED  /  1 POINT" : "INDEPENDENT  /  1 POINT", r.x() + 12, labelY + 3, VERDIGRIS, false);
-        int textTop = labelY + 23;
-        if (height < 230) textTop = r.y() + 8;
-        int textBottom = r.bottom() - (hasTools(node.id()) ? 60 : 36);
+        var inspectorText = AxiomLayout.inspectorText(layout, label.size(), hasTools(node.id()));
+        var body = inspectorText.body();
+        if (!inspectorText.scrollHeader()) {
+            if (!layout.stacked()) {
+                glyph(g, r.x() + 21, top + 9, node.id(), MINERAL[node.branch()]);
+                g.drawString(font, "0" + (node.branch() + 1) + " / " + shortBranch(node.branch()).toUpperCase(java.util.Locale.ROOT), r.x() + 39, top, MINERAL[node.branch()], false);
+            }
+            int labelY = top + (layout.stacked() ? 0 : 25);
+            for (var line : label) { g.drawString(font, line, r.x() + 12, labelY, LIGHT, false); labelY += 11; }
+            g.drawString(font, view.selected().contains(node.id()) ? "ALLOCATED  /  1 POINT" : "INDEPENDENT  /  1 POINT", r.x() + 12, labelY + 3, VERDIGRIS, false);
+        }
         String text = node.description() + "\n\n" + node.configuration()
                 + "\n\nLIVING WORLD\n" + (view.active().contains(node.id()) ? "Active in this lineage." : "Not active in this lineage.")
                 + "\n\nFORECAST\n" + view.forecast();
         if (view.configuration().contains(node.id())) text += "\n\nNEXT DRAFT CONFIGURATION\n" + view.configuration().getCompound(node.id());
         if (view.activeConfiguration().contains(node.id())) text += "\n\nACTIVE CONFIGURATION\n" + view.activeConfiguration().getCompound(node.id());
-        if (height < 230) {
-            // At GUI scale four, use the whole remaining viewport as a scrollable inspector.
-            // Title and allocation are part of that scroll instead of covering the description.
-            g.fill(r.x() + 5, r.y() + 5, r.right() - 5, textBottom, INK);
+        if (inspectorText.scrollHeader()) {
+            // Title and allocation scroll with the body if fixed headings would crowd it out.
             text = node.label() + "\n" + (view.selected().contains(node.id()) ? "Allocated · 1 point" : "Independent · 1 point") + "\n\n" + text;
         }
         List<FormattedCharSequence> lines = font.split(Component.literal(text), r.width() - 28);
-        int visible = Math.max(0, (textBottom - textTop) / 11);
+        int visible = body.height() / 11;
         detailScroll = Math.max(0, Math.min(detailScroll, Math.max(0, lines.size() - visible)));
-        if (textBottom > textTop) {
-            g.enableScissor(r.x() + 8, textTop, r.right() - 8, textBottom);
-            for (int i = detailScroll; i < Math.min(lines.size(), detailScroll + visible); i++)
-                g.drawString(font, lines.get(i), r.x() + 12, textTop + (i - detailScroll) * 11, MUTED, false);
-            g.disableScissor();
-            if (lines.size() > visible) g.drawString(font, "↕", r.right() - 13, textTop, COPPER, false);
+        if (visible > 0) {
+            g.enableScissor(body.x(), body.y(), body.right(), body.bottom());
+            try {
+                for (int i = detailScroll; i < Math.min(lines.size(), detailScroll + visible); i++)
+                    g.drawString(font, lines.get(i), r.x() + 12, body.y() + (i - detailScroll) * 11, MUTED, false);
+            } finally { g.disableScissor(); }
+            if (lines.size() > visible) g.drawString(font, "↕", r.right() - 13, body.y(), COPPER, false);
         }
     }
 

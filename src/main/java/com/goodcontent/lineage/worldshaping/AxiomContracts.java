@@ -4,10 +4,11 @@ import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import java.io.IOException;
 import com.goodcontent.lineage.DurableControlFile;
 import com.goodcontent.lineage.PrestigeContracts;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -99,7 +100,10 @@ public final class AxiomContracts {
     }
     public static Build decode(byte[] bytes) {
         if (bytes.length > MAX_BYTES) throw new IllegalArgumentException("World-law contract exceeds bounded size");
-        JsonObject root = strictJson(new String(bytes, StandardCharsets.UTF_8)).getAsJsonObject();
+        final String source;
+        try { source = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString(); }
+        catch (CharacterCodingException error) { throw new IllegalArgumentException("World-law contract is not valid UTF-8", error); }
+        JsonObject root = strictJson(source).getAsJsonObject();
         if (root.has("schema") && !text(root.get("schema")).equals(SCHEMA)) {
             throw new com.goodcontent.lineage.PrestigeContracts.UnsupportedControlFormat("Unsupported world-law contract schema");
         }
@@ -109,11 +113,18 @@ public final class AxiomContracts {
         for (JsonElement value : root.getAsJsonArray("selected")) if (!selected.add(text(value))) throw new IllegalArgumentException("Duplicate world law");
         Map<String, Map<String, String>> configuration = new LinkedHashMap<>();
         for (var entry : root.getAsJsonObject("configuration").entrySet()) configuration.put(entry.getKey(), strings(entry.getValue().getAsJsonObject()));
+        if (!configuration.keySet().equals(selected)) throw new IllegalArgumentException("Incomplete stored world-law configuration");
+        for (String id : selected) {
+            if (!configuration.get(id).keySet().containsAll(AxiomConfiguration.defaults(id).keySet())) {
+                throw new IllegalArgumentException("Missing stored configuration fields for " + id);
+            }
+        }
         Build value = new Build(text(root.get("phase")), text(root.get("lineage")), number(root.get("base_generation")), number(root.get("revision")), text(root.get("transaction")), text(root.get("source_world")), selected, configuration, strings(root.getAsJsonObject("payloads")), strings(root.getAsJsonObject("nominators")));
         if (!digest(value).equals(text(root.get("sha256")))) throw new IllegalArgumentException("World-law contract checksum mismatch");
         return value;
     }
     static JsonElement strictJson(String source) {
+        validateJsonStringSyntax(source);
         try (com.google.gson.stream.JsonReader reader = new com.google.gson.stream.JsonReader(new java.io.StringReader(source))) {
             reader.setLenient(false);
             JsonElement result = readJson(reader, 0);
@@ -121,6 +132,30 @@ public final class AxiomContracts {
             return result;
         } catch (IOException error) { throw new IllegalArgumentException("Malformed world-law JSON", error); }
     }
+    /** Gson's legacy non-lenient reader still accepts some non-JSON characters and escapes in quoted strings. */
+    private static void validateJsonStringSyntax(String source) {
+        boolean quoted = false;
+        for (int index = 0; index < source.length(); index++) {
+            char c = source.charAt(index);
+            if (c == '"') { quoted = !quoted; continue; }
+            if (!quoted) continue;
+            if (c < 0x20) throw new IllegalArgumentException("Unescaped control character in contract JSON");
+            if (c != '\\') continue;
+            if (++index == source.length()) throw new IllegalArgumentException("Truncated contract JSON escape");
+            char escape = source.charAt(index);
+            if (escape == 'u') {
+                for (int digit = 0; digit < 4; digit++) {
+                    if (++index == source.length() || "0123456789abcdefABCDEF".indexOf(source.charAt(index)) < 0) {
+                        throw new IllegalArgumentException("Invalid contract JSON Unicode escape");
+                    }
+                }
+            } else if ("\"\\/bfnrt".indexOf(escape) < 0) {
+                throw new IllegalArgumentException("Invalid contract JSON escape");
+            }
+        }
+        if (quoted) throw new IllegalArgumentException("Unterminated contract JSON string");
+    }
+
     private static JsonElement readJson(com.google.gson.stream.JsonReader reader, int depth) throws IOException {
         if (depth > 12) throw new IllegalArgumentException("Contract JSON nesting exceeds bounds");
         switch (reader.peek()) {

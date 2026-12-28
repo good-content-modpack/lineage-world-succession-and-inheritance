@@ -5,6 +5,7 @@ import net.minecraft.gametest.framework.GameTest;
 import net.minecraft.gametest.framework.GameTestHelper;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.Container;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.entity.BlockEntity;
@@ -595,9 +596,10 @@ public final class RecipeAxiomGameTests {
         var altarBlock = ForgeRegistries.BLOCKS.getValue(id("bloodmagic:altar"));
         var runeBlock = ForgeRegistries.BLOCKS.getValue(id("bloodmagic:blankrune"));
         helper.assertTrue(altarBlock != null && runeBlock != null, "Pinned altar/runes required for actual sacrifice");
+        try (var cleanup = new FixtureRestoration.Scope()) {
         for (int x = -1; x <= 1; x++) for (int z = -1; z <= 1; z++) if (x != 0 || z != 0)
-            helper.setBlock(altarPos.offset(x, -1, z), runeBlock);
-        helper.setBlock(altarPos, altarBlock);
+            placeSacrificeFixtureBlock(cleanup, helper, altarPos.offset(x, -1, z), runeBlock, false);
+        placeSacrificeFixtureBlock(cleanup, helper, altarPos, altarBlock, true);
         BlockEntity entity = helper.getLevel().getBlockEntity(helper.absolutePos(altarPos));
         helper.assertTrue(entity instanceof TileAltar, "Actual sacrifice requires a native altar tile");
         TileAltar altar = (TileAltar) entity;
@@ -609,6 +611,9 @@ public final class RecipeAxiomGameTests {
         ItemStack stack = new ItemStack(dagger);
         var server = helper.getLevel().getServer();
         ServerPlayer attacker = new ServerPlayer(server, helper.getLevel(), new GameProfile(UUID.randomUUID(), "AxiomSacrifice"));
+        cleanup.defer("discard sacrifice actor", () -> {
+            attacker.discard(); helper.assertTrue(attacker.isRemoved(), "Sacrifice actor entity must be removed");
+        });
         Connection connection = new Connection(PacketFlow.SERVERBOUND);
         // The vanilla GameTest mock helper passes an inactive Connection into
         // PlayerList, whose Forge filters dereference its null channel. A normal
@@ -620,8 +625,14 @@ public final class RecipeAxiomGameTests {
                 nativeChannel.pipeline().addLast("packet_handler", connection);
             }
         });
-        LivingEntity victim = null, negative = null;
-        try {
+        cleanup.defer("drain sacrifice actor channel", () -> {
+            channel.finishAndReleaseAll(); helper.assertTrue(!channel.isOpen(), "Native sacrifice channel must be closed");
+        });
+        cleanup.defer("remove sacrifice actor", () -> {
+            if (server.getPlayerList().getPlayer(attacker.getUUID()) == attacker) server.getPlayerList().remove(attacker);
+            helper.assertTrue(server.getPlayerList().getPlayer(attacker.getUUID()) == null, "Sacrifice actor membership must be removed");
+        });
+        cleanup.defer("clear sacrifice actor hand", () -> attacker.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY));
             channel.runPendingTasks();
             channel.checkException();
             helper.assertTrue(connection.channel() == channel && channel.isActive()
@@ -658,7 +669,8 @@ public final class RecipeAxiomGameTests {
             attacker.teleportTo(helper.getLevel(), helper.absolutePos(targetPos).getX() + 0.5,
                     helper.absolutePos(targetPos).getY(), helper.absolutePos(targetPos).getZ() + 1.5, 0.0F, 0.0F);
             attacker.setItemInHand(InteractionHand.MAIN_HAND, stack);
-            victim = naturalSacrificeTarget(helper, targetPos);
+            LivingEntity victim = naturalSacrificeTarget(helper, targetPos);
+            cleanup.defer("discard sacrifice victim", victim::discard);
             helper.assertTrue(victim.isAlive() && !victim.isBaby(), "Actual sacrifice victim must be a live naturally initialized adult");
             helper.assertTrue(PlayerSacrificeHelper.getAltar(helper.getLevel(), victim.blockPosition()) == altar,
                     "Native search must select this fixture's physical altar, not another test's tile");
@@ -674,7 +686,8 @@ public final class RecipeAxiomGameTests {
             helper.assertTrue(!victim.isAlive() || victim.isDeadOrDying(), "Actual native dagger sacrifice must kill the target");
 
             helper.setBlock(altarPos, Blocks.AIR);
-            negative = naturalSacrificeTarget(helper, targetPos);
+            LivingEntity negative = naturalSacrificeTarget(helper, targetPos);
+            cleanup.defer("discard negative sacrifice victim", negative::discard);
             helper.assertTrue(PlayerSacrificeHelper.getAltar(helper.getLevel(), negative.blockPosition()) == null,
                     "No-altar negative must not accidentally see another test's altar");
             float healthBefore = negative.getHealth();
@@ -684,20 +697,25 @@ public final class RecipeAxiomGameTests {
                     "No-altar native dagger hook must not sacrifice or modify target health");
             helper.assertTrue(altar.getCurrentBlood() == lpBeforeRejectedAttack, "No-altar attack must add zero LP");
             System.out.println("WLM_RECIPE_AXIOMS actual_dagger_item_sacrifice_oracles=PASS native_lp_delta=" + delta + " no_altar_negative=PASS");
-        } finally {
-            if (victim != null) victim.discard();
-            if (negative != null) negative.discard();
-            attacker.setItemInHand(InteractionHand.MAIN_HAND, ItemStack.EMPTY);
-            try {
-                if (server.getPlayerList().getPlayer(attacker.getUUID()) == attacker) server.getPlayerList().remove(attacker);
-            } finally {
-                attacker.discard();
-                channel.finishAndReleaseAll();
-            }
         }
-        helper.assertTrue(server.getPlayerList().getPlayer(attacker.getUUID()) == null && attacker.isRemoved() && !channel.isOpen(),
-                "Actual actor fixture must clean membership, entity and native channel before success");
         helper.succeed();
+    }
+
+    private static void placeSacrificeFixtureBlock(FixtureRestoration.Scope cleanup, GameTestHelper helper,
+                                                    BlockPos relative, Block block, boolean altar) {
+        var level = helper.getLevel();
+        var pos = helper.absolutePos(relative);
+        var prior = level.getBlockState(pos);
+        helper.assertTrue(level.getBlockEntity(pos) == null, "Sacrifice fixture requires a BE-free block position");
+        cleanup.defer("restore sacrifice block " + pos, () -> {
+            var actual = level.getBlockState(pos);
+            if (!actual.equals(prior) && !actual.is(block) && !(altar && actual.isAir()))
+                throw new IllegalStateException("Sacrifice fixture lost ownership at " + pos);
+            if (!actual.equals(prior)) level.setBlock(pos, prior, 3);
+            if (!level.getBlockState(pos).equals(prior) || level.getBlockEntity(pos) != null)
+                throw new IllegalStateException("Sacrifice fixture failed to restore " + pos);
+        });
+        helper.setBlock(relative, block);
     }
 
     private static int nativeSacrificePerHealth(EntityType<?> type) {
@@ -811,9 +829,14 @@ public final class RecipeAxiomGameTests {
         var level = helper.getLevel();
         var previous = level.getBlockState(absolute);
         helper.assertTrue(level.getBlockEntity(absolute) == null, "Negative table must not overwrite a block entity");
+        try (var cleanup = new FixtureRestoration.Scope()) {
+        cleanup.defer("restore negative fixture table", () -> restoreFixtureTable(level, absolute, previous));
         helper.setBlock(tablePos, Blocks.CRAFTING_TABLE);
         var server = level.getServer();
         ServerPlayer actor = new ServerPlayer(server, level, new GameProfile(UUID.randomUUID(), "AxiomNoCraft"));
+        cleanup.defer("discard negative crafting actor", () -> {
+            actor.discard(); helper.assertTrue(actor.isRemoved(), "Negative actor entity must be removed");
+        });
         Connection connection = new Connection(PacketFlow.SERVERBOUND);
         EmbeddedChannel channel = new EmbeddedChannel(new ChannelInitializer<Channel>() {
             @Override protected void initChannel(Channel nativeChannel) {
@@ -821,7 +844,17 @@ public final class RecipeAxiomGameTests {
                 nativeChannel.pipeline().addLast("packet_handler", connection);
             }
         });
-        try {
+        cleanup.defer("drain negative crafting channel", () -> {
+            channel.finishAndReleaseAll(); helper.assertTrue(!channel.isOpen(), "Negative native channel must be closed");
+        });
+        cleanup.defer("remove negative crafting actor", () -> {
+            if (server.getPlayerList().getPlayer(actor.getUUID()) == actor) server.getPlayerList().remove(actor);
+            helper.assertTrue(server.getPlayerList().getPlayer(actor.getUUID()) == null, "Negative actor membership must be removed");
+        });
+        cleanup.defer("clear negative crafting inventory", () -> actor.getInventory().clearContent());
+        cleanup.defer("close negative crafting menu", () -> {
+            if (actor.connection != null && actor.containerMenu instanceof CraftingMenu) actor.closeContainer();
+        });
             // Same public native LOGIN/intention setup as the actual dagger actor;
             // synthetic transport is not real client or peer-negotiation proof.
             channel.runPendingTasks(); channel.checkException();
@@ -909,21 +942,16 @@ public final class RecipeAxiomGameTests {
                 helper.assertTrue(result.getItem().isEmpty() && result.remove(1).isEmpty(), "Empty chest recraft created free output");
                 System.out.println("WLM_RECIPE_AXIOMS native_missing_center_ordinary_chest_take=PASS planks_consumed=8 chest=1 wheel=0 no_dup=PASS");
             }
-        } finally {
-            try {
-                // Before native admission the actor has no packet listener;
-                // never mask a LOGIN failure by closing an uninitialized menu.
-                if (actor.connection != null && actor.containerMenu instanceof CraftingMenu) actor.closeContainer();
-                actor.getInventory().clearContent();
-                if (server.getPlayerList().getPlayer(actor.getUUID()) == actor) server.getPlayerList().remove(actor);
-            } finally {
-                actor.discard();
-                channel.finishAndReleaseAll();
-                level.setBlock(absolute, previous, 3);
-            }
         }
-        helper.assertTrue(server.getPlayerList().getPlayer(actor.getUUID()) == null && actor.isRemoved() && !channel.isOpen(),
-                "Negative actor/menu/channel must be cleaned before success");
+    }
+
+    private static void restoreFixtureTable(net.minecraft.server.level.ServerLevel level, BlockPos pos,
+                                            net.minecraft.world.level.block.state.BlockState previous) {
+        var current = level.getBlockState(pos);
+        if (level.getBlockEntity(pos) != null || (!current.equals(previous) && !current.is(Blocks.CRAFTING_TABLE)))
+            throw new IllegalStateException("Fixture table position ownership changed at " + pos);
+        if (!current.equals(previous)) level.setBlock(pos, previous, 3);
+        if (!level.getBlockState(pos).equals(previous)) throw new IllegalStateException("Fixture table restore failed at " + pos);
     }
 
     private static ItemStack takeNativeCraft(GameTestHelper helper, String suffix, int width, int height,
@@ -935,9 +963,13 @@ public final class RecipeAxiomGameTests {
         var level = helper.getLevel();
         var previousState = level.getBlockState(absolute);
         helper.assertTrue(level.getBlockEntity(absolute) == null, "Fixture crafting table must not overwrite a block entity");
-        helper.setBlock(tablePos, Blocks.CRAFTING_TABLE);
-        FakePlayer actor = new FakePlayer(level, new GameProfile(UUID.randomUUID(), "AxiomCraft"));
-        try {
+        try (var cleanup = new FixtureRestoration.Scope()) {
+            cleanup.defer("restore positive fixture table", () -> restoreFixtureTable(level, absolute, previousState));
+            helper.setBlock(tablePos, Blocks.CRAFTING_TABLE);
+            FakePlayer actor = new FakePlayer(level, new GameProfile(UUID.randomUUID(), "AxiomCraft"));
+            cleanup.defer("discard positive crafting actor", actor::discard);
+            cleanup.defer("clear positive crafting inventory", () -> actor.getInventory().clearContent());
+            cleanup.defer("close positive crafting menu", () -> { if (actor.containerMenu instanceof CraftingMenu) actor.closeContainer(); });
             actor.moveTo(absolute.getX() + 0.5, absolute.getY(), absolute.getZ() + 1.5);
             var provider = level.getBlockState(absolute).getMenuProvider(level, absolute);
             helper.assertTrue(provider != null && actor.openMenu(provider).isPresent(), "Physical native table menu must open");
@@ -992,14 +1024,6 @@ public final class RecipeAxiomGameTests {
                     "Physical result transfer must not leave a duplicate in actor inventory");
             System.out.println("WLM_RECIPE_AXIOMS native_result_slot_take=PASS recipe=" + suffix + " count=" + count);
             return transferred;
-        } finally {
-            try {
-                actor.closeContainer();
-                actor.getInventory().clearContent();
-                actor.discard();
-            } finally {
-                level.setBlock(absolute, previousState, 3);
-            }
         }
     }
 

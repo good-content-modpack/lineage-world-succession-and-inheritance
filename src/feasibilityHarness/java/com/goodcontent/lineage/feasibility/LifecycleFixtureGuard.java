@@ -16,6 +16,7 @@ public final class LifecycleFixtureGuard {
     static final String CASE = "sequentialactualservicelifecycleandcommunalclaims";
     static final String ROOT_PROPERTY = "world_axioms.lifecycleFixtureRoot";
     private static final String MARKER = ".lineage-lifecycle-fixture";
+    private static final String CONTAMINATED = ".lineage-lifecycle-contaminated";
     private LifecycleFixtureGuard() {}
 
     static void requireSelection() {
@@ -44,6 +45,10 @@ public final class LifecycleFixtureGuard {
         if (!expectedWorld.equals(world.toAbsolutePath().normalize()) || !expectedWorld.equals(world.toRealPath())) {
             throw new IOException("The lifecycle fixture must use the owned world directly below the disposable root");
         }
+        try {
+            Files.readAttributes(root.resolve(CONTAMINATED), BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            throw new IOException("Lifecycle fixture is quarantined after a failed restoration; preserve this attempt");
+        } catch (NoSuchFileException genuinelyAbsent) { }
         Path marker = root.resolve(MARKER);
         byte[] expected = ("world-axiom-lifecycle-v1\n" + root.getFileName() + "\n").getBytes(StandardCharsets.UTF_8);
         if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Missing disposable lifecycle marker");
@@ -55,6 +60,13 @@ public final class LifecycleFixtureGuard {
             requireOwnedPath(root, root.resolve(relative));
         }
         return root;
+    }
+
+    public static void quarantine(Path root, String reason) throws IOException {
+        Path marker = root.resolve(CONTAMINATED);
+        requireOwnedPath(root, marker);
+        try { Files.writeString(marker, reason + "\n", java.nio.file.StandardOpenOption.CREATE_NEW); }
+        catch (java.nio.file.FileAlreadyExistsException priorFailure) { /* immutable quarantine evidence */ }
     }
 
     public static void requireOwnedPath(Path root, Path file) throws IOException {

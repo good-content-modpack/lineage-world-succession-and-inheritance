@@ -21,7 +21,7 @@ public abstract class AxiomSavedDataAtomicMixin {
         SavedData data = (SavedData) (Object) this;
         // Do not cancel a clean instance: retain vanilla's own normal no-op path.
         if (!data.isDirty() || !axioms$isScoped(data)) return;
-        AxiomSavedDataWriter.write(data, file.toPath());
+        AxiomSavedDataWriter.writeScoped(data, file.toPath());
         callback.cancel();
     }
 
