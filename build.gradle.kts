@@ -35,6 +35,8 @@ configurations[feasibilityHarness.runtimeOnlyConfigurationName].extendsFrom(conf
 
 minecraft {
     mappings("official", property("minecraft_version") as String)
+    // Only the feasibility harness JAR carries these access rules.
+    accessTransformer(file("src/feasibilityHarness/resources/META-INF/accesstransformer.cfg"))
     copyIdeResources = true
     runs {
         configureEach {
@@ -154,6 +156,8 @@ dependencies {
     add(feasibilityHarness.compileOnlyConfigurationName,
         deobf("worldcondenser.lab:better-chemlib-hazards:0.2.0"))
     testImplementation("org.junit.jupiter:junit-jupiter:5.10.2")
+    testImplementation(deobf("curse.maven:complicated-bees-1100137:8277762"))
+    testRuntimeOnly(deobf("curse.maven:genetic-animals-313213:9708517"))
 }
 
 tasks.named<Jar>("jar") {

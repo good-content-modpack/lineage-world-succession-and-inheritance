@@ -43,8 +43,8 @@ final class LandingChunkRequestsTest {
 
     @Test void coordinatorNeverCallsGetChunkFutureOnTheTickThread() throws Exception {
         String source = Files.readString(Path.of("src/main/java/com/goodcontent/lineage/PrestigeCoordinator.java"));
-        assertTrue(source.contains("LandingChunkRequests.offServerThread(() ->\n"
-                + "                    level.getChunkSource().getChunkFuture("));
+        assertTrue(source.replaceAll("\\s+", "").contains("LandingChunkRequests.offServerThread(()->"
+                + "level.getChunkSource().getChunkFuture(chunk.x,chunk.z,ChunkStatus.FULL,true))"));
         assertEquals(1, source.split("getChunkFuture\\(", -1).length - 1);
         assertTrue(source.contains("if (surfaceProbe != null || pendingChunk != null) return TickResult.pending();"));
     }

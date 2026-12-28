@@ -39,8 +39,25 @@ final class ReflectionBoundaryTest {
                     .filter(path -> path.getFileName().toString().endsWith(".class") && !hasTestSourceSet(root.relativize(path)))
                     .toList()) {
                 String bytecode = new String(Files.readAllBytes(file), java.nio.charset.StandardCharsets.ISO_8859_1);
-                for (String marker : BINARY_MARKERS) assertFalse(bytecode.contains(marker), file + ": " + marker);
+                for (String marker : BINARY_MARKERS) assertFalse(hasMarker(bytecode, marker), file + ": " + marker);
             }
+        }
+    }
+
+    private static boolean hasMarker(String bytecode, String marker) {
+        // StackWalker.StackFrame.getMethodName is not Class.getMethod. Match the
+        // complete CONSTANT_Utf8 entry so adjacent reflective members remain visible.
+        if (marker.equals("getMethod")) bytecode = bytecode.replace("\001\000\015getMethodName", "");
+        return bytecode.contains(marker);
+    }
+
+    @Test void stackFrameMetadataDoesNotMaskReflectiveLookups() {
+        String frame = "\001\000\015getMethodName";
+        assertFalse(hasMarker(frame, "getMethod"));
+        for (String name : List.of("getMethod", "getMethods", "getDeclaredMethod", "getDeclaredMethods")) {
+            String member = "\001\000" + (char) name.length() + name;
+            org.junit.jupiter.api.Assertions.assertTrue(hasMarker(frame + member, name.startsWith("getDeclared")
+                    ? "getDeclaredMethod" : "getMethod"));
         }
     }
 

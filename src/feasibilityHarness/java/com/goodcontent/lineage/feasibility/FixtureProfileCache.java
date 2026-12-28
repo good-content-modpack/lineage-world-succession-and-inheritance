@@ -2,11 +2,8 @@ package com.goodcontent.lineage.feasibility;
 
 import com.google.gson.JsonParser;
 import com.mojang.authlib.GameProfile;
-import cpw.mods.modlauncher.api.INameMappingService;
 import net.minecraft.server.players.GameProfileCache;
-import net.minecraftforge.fml.util.ObfuscationReflectionHelper;
 
-import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,7 +11,6 @@ import java.util.Collection;
 import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
-import java.util.function.UnaryOperator;
 
 /** Pinned vanilla cache access confined to the disposable native lifecycle fixture. */
 public final class FixtureProfileCache {
@@ -23,28 +19,11 @@ public final class FixtureProfileCache {
     private final Path file;
 
     public FixtureProfileCache(GameProfileCache cache, Path expectedFile) throws IOException {
-        this(cache, expectedFile, name -> ObfuscationReflectionHelper.remapName(INameMappingService.Domain.FIELD, name));
-    }
-
-    FixtureProfileCache(GameProfileCache cache, Path expectedFile, UnaryOperator<String> remap) throws IOException {
         this.cache = cache;
-        try {
-            byName = (Map<?, ?>) field(cache, remap, "f_10966_", "profilesByName");
-            byId = (Map<?, ?>) field(cache, remap, "f_10967_", "profilesByUUID");
-            file = ((File) field(cache, remap, "f_10970_", "file")).toPath().toAbsolutePath().normalize();
-        } catch (ReflectiveOperationException e) {
-            throw new IOException("Cannot isolate the pinned native profile cache", e);
-        }
+        byName = cache.profilesByName;
+        byId = cache.profilesByUUID;
+        file = cache.file.toPath().toAbsolutePath().normalize();
         if (!file.equals(expectedFile.toAbsolutePath().normalize())) throw new IOException("Unexpected native profile cache path: " + file);
-    }
-
-    private static Object field(GameProfileCache cache, UnaryOperator<String> remap, String srg, String official)
-            throws ReflectiveOperationException {
-        java.lang.reflect.Field field;
-        try { field = GameProfileCache.class.getDeclaredField(remap.apply(srg)); }
-        catch (NoSuchFieldException unmapped) { field = GameProfileCache.class.getDeclaredField(official); }
-        field.setAccessible(true);
-        return field.get(cache);
     }
 
     public void requireAbsent(GameProfile profile) throws IOException {

@@ -44,6 +44,7 @@ class CondenserInteractionStateTest {
     }
 
     @Test void chamberVisualFollowsOnlyTheOwnedStageOrigin() {
+        SchematicannonSubstitutionsTest.bootstrapMinecraft();
         var pos = new BlockPos(1, 2, 3);
         var origin = new CondenserStageVisual.Origin(Level.OVERWORLD, pos);
         assertTrue(CondenserStageVisual.matches(origin, Level.OVERWORLD, pos));

@@ -10,7 +10,6 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.UUID;
-import java.util.function.UnaryOperator;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -20,7 +19,7 @@ final class FixtureProfileCacheTest {
     @Test void laterCacheSaveDoesNotReintroduceRetiredProfile() throws Exception {
         var path = temp.resolve("usercache.json");
         var cache = new GameProfileCache(null, path.toFile());
-        var scope = new FixtureProfileCache(cache, path, UnaryOperator.identity());
+        var scope = new FixtureProfileCache(cache, path);
         var retained = new GameProfile(UUID.randomUUID(), "Retained");
         var actor = new GameProfile(UUID.randomUUID(), "FixtureActor");
         cache.add(retained);
@@ -37,7 +36,7 @@ final class FixtureProfileCacheTest {
     @Test void noCaseInsensitiveNameClobberOrUnprovenEviction() throws Exception {
         var path = temp.resolve("usercache.json");
         var cache = new GameProfileCache(null, path.toFile());
-        var scope = new FixtureProfileCache(cache, path, UnaryOperator.identity());
+        var scope = new FixtureProfileCache(cache, path);
         var foreign = new GameProfile(UUID.randomUUID(), "FixtureActor");
         cache.add(foreign);
         assertThrows(IOException.class, () -> scope.requireAbsent(new GameProfile(UUID.randomUUID(), "fixtureactor")));
