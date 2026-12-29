@@ -32,18 +32,25 @@ public final class WorldCondenserGameTests {
         var level = helper.getLevel();
         var server = level.getServer();
         BlockPos previousSpawn = level.getSharedSpawnPos();
+        float previousAngle = level.getSharedSpawnAngle();
         int previousRadius = level.getGameRules().getInt(GameRules.RULE_SPAWN_RADIUS);
         BlockPos target = helper.absolutePos(new BlockPos(2, 2, 2));
-        PrestigeCoordinator.configureSuccessorSpawn(server, level, target);
-        if (!level.getSharedSpawnPos().equals(target)
-                || level.getGameRules().getInt(GameRules.RULE_SPAWN_RADIUS) != 0) {
-            helper.fail("Successor landing did not become the exact zero-radius world spawn");
-            return;
+        try {
+            PrestigeCoordinator.configureSuccessorSpawn(server, level, target);
+            if (!level.getSharedSpawnPos().equals(target)
+                    || level.getGameRules().getInt(GameRules.RULE_SPAWN_RADIUS) != 0) {
+                helper.fail("Successor landing did not become the exact zero-radius world spawn");
+                return;
+            }
+        } finally {
+            level.getChunkSource().removeRegionTicket(TicketType.START, new ChunkPos(target), 11, Unit.INSTANCE);
+            level.setDefaultSpawnPos(previousSpawn, previousAngle);
+            level.getChunkSource().addRegionTicket(TicketType.START, new ChunkPos(previousSpawn), 11, Unit.INSTANCE);
+            level.getGameRules().getRule(GameRules.RULE_SPAWN_RADIUS).set(previousRadius, server);
         }
-        level.getChunkSource().removeRegionTicket(TicketType.START, new ChunkPos(target), 11, Unit.INSTANCE);
-        level.setDefaultSpawnPos(previousSpawn, 0.0F);
-        level.getChunkSource().addRegionTicket(TicketType.START, new ChunkPos(previousSpawn), 11, Unit.INSTANCE);
-        level.getGameRules().getRule(GameRules.RULE_SPAWN_RADIUS).set(previousRadius, server);
+        helper.assertTrue(level.getSharedSpawnPos().equals(previousSpawn) && level.getSharedSpawnAngle() == previousAngle
+                && level.getGameRules().getInt(GameRules.RULE_SPAWN_RADIUS) == previousRadius,
+                "Successor spawn fixture did not restore the original spawn, angle and radius");
         helper.succeed();
     }
 
